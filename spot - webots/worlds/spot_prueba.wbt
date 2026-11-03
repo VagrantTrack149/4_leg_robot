@@ -7,20 +7,20 @@ EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/project
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/solids/protos/SolidBox.proto"
 
 WorldInfo {
+  basicTimeStep 8
 }
 Viewpoint {
-  orientation -0.21416664727402726 0.12992163762344303 0.9681182857857014 2.0450575062282383
-  position 1.4033516863979905 -2.5084135801723755 0.9381142610133063
+  orientation -0.2071175500400188 0.12852979535013942 0.9698362811179378 2.058054883115105
+  position 3.139691999167685 -5.204272206779782 2.4622472397602424
   follow "Spot"
 }
 SolidBox {
-  translation 0 0 -0.69
+  translation 0 0 -1.65
   size 0.1 0.1 1.5
 }
 Spot {
-  translation -0.00719946 -0.00154603 0.125951
-  rotation -0.8818026854085278 0.45498440303316895 0.12414997786089174 0.040971147535904064
-  controller "Prueba_npz"
+  translation 0 0 -0.13
+  controller "caminar_lento_prueba"
   supervisor TRUE
 }
 TexturedBackground {

@@ -17,7 +17,7 @@ PASOS_ASENTAMIENTO = 4           # pasos de simulacion extra para que los motore
 
 #  Configuracion para trayectorias leidas desde .npz 
 NPZ_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "circulo_p10_g750_pop600_rep0.npz")
+                         "espiral_p10_g750_pop600_rep0.npz")
 ESCALA_NPZ = 1e-4   # factor de escala para convertir la trayectoria leida a metros
 
 

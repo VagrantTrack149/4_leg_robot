@@ -1,0 +1,2231 @@
+"""
+CONTROLADOR WEBOTS - SPOT (CUADRUPEDO) CON CUATRO MODOS
+
+  MODO_NPZ          : sigue la trayectoria del .npz (con soporte).
+  MODO_CAMINAR      : crawl con control de posición + PIDs (original).
+  MODO_CAMINAR_LENTO: igual pero tiempos x10 y PIDs apagados.
+  MODO_CAMINAR_DIN  : PLANIFICACIÓN OFFLINE + CONTROL POR PAR PURO (computed torque):
+                        fase 1 -> p_des(t), q_des(t), qd_des(t), tau_ff(t) [Euler-Lagrange]
+                        fase 2 -> setPosition(inf)+setVelocity(max)+setTorque(tau_ff + Kp*e + Kd*ed)
+"""
+from controller import Supervisor
+import math, sys, os, unicodedata
+from collections import deque
+import numpy as np
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D  # noqa
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import cuadrupedo as cuad
+except Exception as _e:
+    cuad = None
+    print(f"AVISO: no se pudo importar cuadrupedo.py ({_e}).")
+
+TIME_STEP = 8
+
+#  MODO
+MODO_NPZ           = "Trayectoria NPZ"
+MODO_CAMINAR       = "Caminar"
+MODO_CAMINAR_LENTO = "Caminar lento"
+MODO_CAMINAR_DIN   = "Caminar dinámico"            # = normal
+MODO_DIN_RAPIDA    = "Caminar dinámico rápido"
+MODO_DIN_NORMAL    = "Caminar dinámico normal"
+MODO_DIN_LENTA     = "Caminar dinámico lento"
+MODO_DIN_PUNTO     = "Ir a punto dinámico"
+
+#  destino para MODO_DIN_PUNTO
+OBJETIVO_XY     = (-6.0, 2.0)    # [m]  (x adelante, y izquierda +)
+OBJETIVO_MARCO  = 'mundo'        # 'inicio' = marco del robot al arrancar | 'mundo' = ejes del mundo
+PERFIL_IR_A_PUNTO = 'normal'      # 'lenta' | 'normal' | 'rapida' (prioriza suavidad)
+OBJETIVO_TOL    = 0.05          # [m] radio de llegada
+REPLAN_ACTIVO   = True          # corrige la ruta en lazo cerrado con la pose medida
+REPLAN_CADA_CICLOS = 1.0        # replanifica una vez por ciclo para reducir cambios de referencia
+
+FACTOR_TIEMPO_LENTO = 10.0
+CONTROL_ACTIVO = True
+MODO = MODO_DIN_PUNTO
+if len(sys.argv) > 1:
+    def _es_num(s):
+        try: float(s); return True
+        except ValueError: return False
+    _nums = [float(a) for a in sys.argv[1:] if _es_num(a)]
+    _txt  = [a for a in sys.argv[1:] if not _es_num(a)]
+    if _txt:       MODO = " ".join(_txt)
+    if len(_nums) >= 2: OBJETIVO_XY = (_nums[0], _nums[1])   # p.ej.:  "Ir a punto dinámico" 1.5 0.5
+
+
+def normalizar_modo(valor):
+    txt = unicodedata.normalize('NFD', str(valor)).encode('ascii','ignore').decode().lower().strip()
+    if 'npz' in txt or 'trayectoria' in txt: return 'NPZ'
+    if 'dinam' in txt:
+        if 'punto' in txt or 'goto' in txt or 'ir a' in txt: return 'DIN_PUNTO'
+        if 'rapid' in txt:                                   return 'DIN_RAPIDA'
+        if 'lent' in txt:                                    return 'DIN_LENTA'
+        return 'DIN_NORMAL'                                  # "normal" o sin calificador
+    if 'lento' in txt:                       return 'CAMINAR_LENTO'
+    if 'camin' in txt:                       return 'CAMINAR'
+    raise ValueError(f"MODO '{valor}' no reconocido.")
+
+
+N_PUNTOS = 100
+N_REF_RMSE = 20
+TIPO_TRAYECTORIA = 'npz'
+PAUSA_GRAFICO = 0.001
+PASOS_ASENTAMIENTO = 4
+NPZ_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "espiral_p10_g750_pop600_rep0.npz")
+ESCALA_NPZ = 1e-4
+
+
+#  PARÁMETROS CAMINAR
+ALTURA_CUERPO = 0.50
+DX_NOMINAL = None
+LARGO_PASO = 0.15
+ALTURA_PASO = 0.06
+T_CICLO = 2.5
+DUTY = 0.80
+FASE_PATA = {'front left': 0.00, 'rear right': 0.25,
+             'front right': 0.50, 'rear left': 0.75}
+PERFIL_ELEVACION = 'seno_elevado'
+ALTURA_MIN_AIRE = 0.003
+MARGEN_ESTABILIDAD = 0.02
+SWAY_MAX = 0.10
+SWAY_EXTRA = 0.5
+
+T_LEVANTAR = 3.0
+T_ASENTAR  = 1.5
+T_CAMINATA = 40.0
+CICLOS_RAMPA = 1.0
+
+PID_LAT   = dict(kp=4.0, ki=0.60, kd=0.20, limite_salida=0.35, limite_integral=0.30)
+PID_RUMBO = dict(kp=4.0, ki=0.60, kd=0.20, limite_salida=0.30, limite_integral=0.25)
+Y_LIM_GIRO = 0.045
+U_MAX_VEL = 0.4
+VELOCIDAD_AJUSTADA = 1.15
+FILTRO_ACTITUD_CICLOS = 1.0
+TAU_FILTRO_RUMBO = 0.0
+FILTRO_LATERAL_CICLOS = 1.0
+
+ACTITUD_ACTIVA = True
+PID_ROLL  = dict(kp=0.20, ki=0.15, kd=0.1, limite_salida=0.05, limite_integral=0.05)
+PID_PITCH = dict(kp=0.20, ki=0.15, kd=0.1, limite_salida=0.05, limite_integral=0.05)
+
+DINAMICA_ACTIVA = True
+TAU_MAX_DEFECTO = 50.0
+USAR_TORQUE_FEEDBACK = True
+ANALISIS_DINAMICA = True
+ACELERACION_MOTOR = None
+
+GRAFICO_EN_VIVO = True
+LIVE_CADA = 10
+TRAZA_CADA = 2
+MOSTRAR_AL_FINAL = True
+CARPETA_SALIDA = os.path.dirname(os.path.abspath(__file__))
+
+#  Control por par puro (computed torque)
+KP_TORQUE_DIN   = 120.0   # [N·m/rad]
+KD_TORQUE_DIN   = 12.0    # [N·m·s/rad]
+TAU_CMD_MAX_DIN = 45.0    # [N·m]
+ALPHA_QD_FILTRO = 0.35    # filtro exp. para qd estimado
+N_WARMUP_TORQUE = 5       # pasos solo τ_ff antes del PD
+
+#  Perfiles de marcha dinámica (la 'normal' son los valores configurados arriba)
+PERFILES_MARCHA = {
+    'lenta':  dict(LARGO_PASO=LARGO_PASO, ALTURA_PASO=0.05, T_CICLO=4.0, DUTY=0.85, T_CAMINATA=60.0),
+    'normal': dict(LARGO_PASO=LARGO_PASO, ALTURA_PASO=ALTURA_PASO, T_CICLO=T_CICLO,
+                   DUTY=DUTY, T_CAMINATA=T_CAMINATA),
+    'rapida': dict(LARGO_PASO=0.18, ALTURA_PASO=0.06, T_CICLO=2.0, DUTY=0.80, T_CAMINATA=30.0),
+}
+PREFIJO_PERFIL = {'lenta': '_lenta', 'normal': '', 'rapida': '_rapida'}
+
+
+def aplicar_perfil(nombre):
+    """Fija los parámetros globales de marcha (los leen Marcha y el planificador)."""
+    global LARGO_PASO, ALTURA_PASO, T_CICLO, DUTY, T_CAMINATA
+    p = PERFILES_MARCHA[nombre]
+    LARGO_PASO, ALTURA_PASO = p['LARGO_PASO'], p['ALTURA_PASO']
+    T_CICLO, DUTY, T_CAMINATA = p['T_CICLO'], p['DUTY'], p['T_CAMINATA']
+    print(f"[PERFIL '{nombre}'] paso={LARGO_PASO} m  alt={ALTURA_PASO} m  ciclo={T_CICLO} s  "
+          f"duty={DUTY}  v≈{LARGO_PASO/(DUTY*T_CICLO):.3f} m/s")
+
+
+#  CLASES DE PATAS
+class SpotLeg:
+    def __init__(self, robot, leg_name):
+        self.name = leg_name
+        self.robot = robot
+        motor_names = {
+            'abduction': f"{leg_name} shoulder abduction motor",
+            'rotation':  f"{leg_name} shoulder rotation motor",
+            'elbow':     f"{leg_name} elbow motor"}
+        sensor_names = {
+            'abduction': f"{leg_name} shoulder abduction sensor",
+            'rotation':  f"{leg_name} shoulder rotation sensor",
+            'elbow':     f"{leg_name} elbow sensor"}
+        self.motors = {}
+        for k, nm in motor_names.items():
+            m = robot.getDevice(nm)
+            if m is None:
+                print(f"ERROR motor '{nm}' para {leg_name}"); sys.exit(1)
+            self.motors[k] = m
+        self.sensors = {}
+        for k, nm in sensor_names.items():
+            s = robot.getDevice(nm)
+            if s is None: continue
+            s.enable(TIME_STEP); self.sensors[k] = s
+        self.limits = {'abduction': (-0.6, 0.5),
+                       'rotation':  (-1.7, 1.7),
+                       'elbow':     (-0.45, 1.6)}
+        self.default_velocity = 3.5
+        self.max_velocity = self._min_motor(lambda m: m.getMaxVelocity(), 6.0)
+        self.max_torque   = self._min_motor(lambda m: m.getMaxTorque(),  TAU_MAX_DEFECTO)
+        self.torque_feedback = False
+        self.torque_mode = False
+
+    def _min_motor(self, getter, fallback):
+        vals = []
+        for m in self.motors.values():
+            try:
+                v = float(getter(m))
+                if v > 0 and math.isfinite(v): vals.append(v)
+            except Exception: pass
+        return min(vals) if vals else fallback
+
+    def habilitar_torque_feedback(self):
+        try:
+            for m in self.motors.values(): m.enableTorqueFeedback(TIME_STEP)
+            self.torque_feedback = True
+        except Exception: self.torque_feedback = False
+
+    def get_torque_feedback(self):
+        if not self.torque_feedback: return np.full(3, np.nan)
+        return np.array([self.motors[k].getTorqueFeedback()
+                         for k in ('abduction','rotation','elbow')], dtype=float)
+
+    def set_angles(self, abduction=None, rotation=None, elbow=None, velocity=None):
+        """Control de POSICIÓN (PID interno normal)."""
+        if velocity is None: velocity = self.default_velocity
+        targets = {'abduction': abduction, 'rotation': rotation, 'elbow': elbow}
+        vels = np.broadcast_to(np.asarray(velocity, dtype=float), (3,))
+        for idx, (key, motor) in enumerate(self.motors.items()):
+            if targets[key] is not None:
+                lo, hi = self.limits[key]
+                v = min(max(targets[key], lo), hi)
+                motor.setPosition(v); motor.setVelocity(float(vels[idx]))
+
+    def enable_torque_mode(self):
+        for m in self.motors.values():
+            try:
+                # setPosition(inf) es lo ÚNICO necesario para activar modo par en Webots
+                m.setPosition(float('inf'))
+                m.setVelocity(self.max_velocity)
+            except Exception as e:
+                print(f"  AVISO: no se pudo entrar en modo torque en {self.name}: {e}")
+        self.torque_mode = True
+
+    def set_torques(self, taus):
+        """Aplica par puro. `taus` es dict {abduction, rotation, elbow}."""
+        for key in ('abduction', 'rotation', 'elbow'):
+            m = self.motors[key]
+            try:
+                m.setTorque(float(taus[key]))
+            except Exception:
+                pass
+
+    def get_sensor_values(self):
+        return {k: s.getValue() for k, s in self.sensors.items()}
+
+    def error_maximo(self, objetivo):
+        v = self.get_sensor_values()
+        claves = ['abduction','rotation','elbow']
+        return max(abs(v.get(k, objetivo[i]) - objetivo[i]) for i, k in enumerate(claves))
+
+
+class SpotRobot:
+    def __init__(self, robot):
+        self.robot = robot
+        self.leg_names = ['front left','front right','rear left','rear right']
+        self.legs = {n: SpotLeg(robot, n) for n in self.leg_names}
+
+    def set_leg(self, leg_name, abduction=None, rotation=None, elbow=None, velocity=None):
+        if leg_name not in self.legs: raise ValueError(leg_name)
+        self.legs[leg_name].set_angles(abduction, rotation, elbow, velocity)
+
+    def set_all_legs(self, angles_dict, velocity=None):
+        for n, a in angles_dict.items():
+            if n in self.legs: self.legs[n].set_angles(**a, velocity=velocity)
+
+    def get_all_sensors(self):
+        return {n: l.get_sensor_values() for n, l in self.legs.items()}
+
+
+#  TRANSFORMACIONES
+def Rx(a): c, s = math.cos(a), math.sin(a); return np.array([[1,0,0,0],[0,c,-s,0],[0,s,c,0],[0,0,0,1]])
+def Ry(a): c, s = math.cos(a), math.sin(a); return np.array([[c,0,s,0],[0,1,0,0],[-s,0,c,0],[0,0,0,1]])
+def Rz(a): c, s = math.cos(a), math.sin(a); return np.array([[c,-s,0,0],[s,c,0,0],[0,0,1,0],[0,0,0,1]])
+def Tx(d): T = np.eye(4); T[0,3] = d; return T
+def Ty(d): T = np.eye(4); T[1,3] = d; return T
+def Tz(d): T = np.eye(4); T[2,3] = d; return T
+
+def rot3_from_axis_angle(axis, angle):
+    axis = np.array(axis, float); axis /= np.linalg.norm(axis)
+    x,y,z = axis; c,s = math.cos(angle), math.sin(angle); C = 1-c
+    return np.array([[x*x*C+c,   x*y*C-z*s, x*z*C+y*s],
+                     [y*x*C+z*s, y*y*C+c,   y*z*C-x*s],
+                     [z*x*C-y*s, z*y*C+x*s, z*z*C+c]])
+
+
+#  CINEMÁTICA
+D1 = 0.0528; D1_Y = 0.0006; D2_Y = -0.00053; D3 = 0.1122
+FEMUR_Y = -0.319729; FEMUR_Z = 0.182338
+FOOT_OFFSET = np.array([0.001038, -0.271321, -0.225038])
+L1 = math.hypot(FEMUR_Y, FEMUR_Z); PHI1 = math.atan2(FEMUR_Z, FEMUR_Y)
+L2 = math.hypot(FOOT_OFFSET[1], FOOT_OFFSET[2]); PHI2 = math.atan2(FOOT_OFFSET[2], FOOT_OFFSET[1])
+
+
+def cinematica_directa(q1, q2, q3, left=True, puntos_intermedios=False):
+    s = -1.0 if left else 1.0
+    a = s * D1; b = D1_Y; vx = s * (D3 + FOOT_OFFSET[0])
+    vy = (D2_Y + FEMUR_Y*math.cos(q2) - FEMUR_Z*math.sin(q2)
+          + FOOT_OFFSET[1]*math.cos(q2+q3) - FOOT_OFFSET[2]*math.sin(q2+q3))
+    vz = (FEMUR_Y*math.sin(q2) + FEMUR_Z*math.cos(q2)
+          + FOOT_OFFSET[1]*math.sin(q2+q3) + FOOT_OFFSET[2]*math.cos(q2+q3))
+    px = a + vx*math.cos(q1) - vy*math.sin(q1)
+    py = b + vx*math.sin(q1) + vy*math.cos(q1)
+    p_pie = np.array([px, py, vz])
+    if not puntos_intermedios: return p_pie
+    T1 = Tx(s*D1) @ Ty(D1_Y) @ Rz(q1)
+    T2 = T1 @ Ty(D2_Y) @ Rx(q2)
+    T_rod = T2 @ Tx(s*D3) @ Ty(FEMUR_Y) @ Tz(FEMUR_Z)
+    p_hombro = T1 @ np.array([0.,0.,0.,1.])
+    p_rodilla= T_rod @ np.array([0.,0.,0.,1.])
+    return p_hombro[:3], p_rodilla[:3], p_pie
+
+
+LIMITS_IK = {'abduction': (-0.6, 0.5), 'rotation': (-1.7, 1.7), 'elbow': (-0.45, 1.6)}
+
+
+def _candidatas_ik(target, left=True):
+    s = -1.0 if left else 1.0
+    a = s*D1; b = D1_Y; vx = s*(D3+FOOT_OFFSET[0])
+    px, py, pz = np.asarray(target, float)
+    r2 = (px-a)**2 + (py-b)**2
+    disc = r2 - vx**2
+    if disc < -1e-9: return []
+    vy_mag = math.sqrt(max(disc, 0.0))
+    sols = []
+    for vy in (vy_mag, -vy_mag):
+        q1 = math.atan2(py-b, px-a) - math.atan2(vy, vx)
+        Zy = vy - D2_Y; Zz = pz
+        R2 = Zy**2 + Zz**2
+        cosang = (R2 - L1**2 - L2**2) / (2*L1*L2)
+        if abs(cosang) > 1 + 1e-6: continue
+        cosang = max(-1.0, min(1.0, cosang))
+        alpha = math.atan2(Zz, Zy)
+        for signo in (1.0, -1.0):
+            delta = signo * math.acos(cosang)
+            beta = math.atan2(L2*math.sin(delta), L1 + L2*math.cos(delta))
+            u = alpha - beta; v = u + delta
+            q2 = u - PHI1; q3 = v - PHI2 - q2
+            q1 = (q1+math.pi) % (2*math.pi) - math.pi
+            q2 = (q2+math.pi) % (2*math.pi) - math.pi
+            q3 = (q3+math.pi) % (2*math.pi) - math.pi
+            sols.append(np.array([q1, q2, q3]))
+    return sols
+
+
+def cinematica_inversa(target_pos, q_init, left=True, max_iter=100, tol=1e-4):
+    cands = _candidatas_ik(target_pos, left)
+    validas = [q for q in cands
+               if (LIMITS_IK['abduction'][0]-1e-9 <= q[0] <= LIMITS_IK['abduction'][1]+1e-9
+                   and LIMITS_IK['rotation'][0]-1e-9 <= q[1] <= LIMITS_IK['rotation'][1]+1e-9
+                   and LIMITS_IK['elbow'][0]-1e-9 <= q[2] <= LIMITS_IK['elbow'][1]+1e-9)]
+    if not validas: raise ValueError("Objetivo inalcanzable")
+    q_ref = np.asarray(q_init, float)
+    return min(validas, key=lambda q: np.linalg.norm(q - q_ref)).copy()
+
+
+#  MONTAJE
+MOUNT_AXIS = (0.577350, -0.577354, -0.577346); MOUNT_ANGLE = 2.094389
+MOUNT_ROTATION = rot3_from_axis_angle(MOUNT_AXIS, MOUNT_ANGLE)
+MOUNT_TRANSLATION = {
+    'front left':  np.array([ 0.3635, 0.0, 0.0118]),
+    'front right': np.array([ 0.3635, 0.0, 0.0118]),
+    'rear left':   np.array([-0.3084, 0.0, 0.0117]),
+    'rear right':  np.array([-0.3084, 0.0, 0.0117])}
+LEG_KEY = {'front left':'FL','front right':'FR','rear left':'RL','rear right':'RR'}
+COLORES = {'front left':'b','front right':'r','rear left':'g','rear right':'m'}
+COLORES_RGB = {'front left':(0,0,1),'front right':(1,0,0),
+               'rear left':(0,1,0),'rear right':(1,0,1)}
+
+
+def a_marco_cuerpo(p_local, leg_name):
+    return MOUNT_TRANSLATION[leg_name] + MOUNT_ROTATION @ p_local
+def cuerpo_a_local(p_cuerpo, leg_name):
+    return MOUNT_ROTATION.T @ (np.asarray(p_cuerpo,float) - MOUNT_TRANSLATION[leg_name])
+def pie_a_mundo(self_node, p_pie_local, leg_name):
+    body_pos = np.array(self_node.getPosition())
+    body_rot = np.array(self_node.getOrientation()).reshape(3,3)
+    return body_pos + body_rot @ a_marco_cuerpo(p_pie_local, leg_name)
+
+
+#  MASAS Y CoG
+MASA_CUERPO = 14.40973585
+COM_CUERPO = np.array([0.022374, 0.0, 0.02032])
+G = 9.81
+
+
+def eslabones_pata(left):
+    s = -1.0 if left else 1.0
+    return [(2.131962264, np.array([0.000643, s*-0.000985966468486107, 0.000873])),
+            (0.934886792, np.array([s*0.11714932354424774, -0.12276425577719878, 0.08285389390894864])),
+            (0.137150943, np.array([s*0.0010379999999999999, -0.12989919535771882, -0.12095184442508211]))]
+
+MASA_PATA = sum(m for m,_ in eslabones_pata(True))
+MASA_ROBOT = MASA_CUERPO + 4.0*MASA_PATA
+
+
+def coms_eslabones_local(q, left):
+    s = -1.0 if left else 1.0; q1,q2,q3 = q
+    R1 = Rz(q1)[:3,:3]; R2 = R1 @ Rx(q2)[:3,:3]; R3 = R2 @ Rx(q3)[:3,:3]
+    d1 = np.array([s*D1, D1_Y, 0.0]); d2 = d1 + R1 @ np.array([0.0, D2_Y, 0.0])
+    d_rod = d2 + R2 @ np.array([s*D3, FEMUR_Y, FEMUR_Z])
+    (m1,c1),(m2,c2),(m3,c3) = eslabones_pata(left)
+    return [(m1, d1 + R1@c1), (m2, d2 + R2@c2), (m3, d_rod + R3@c3)]
+
+
+def com_robot_cuerpo(q_por_pata):
+    acc = MASA_CUERPO * COM_CUERPO; masa = MASA_CUERPO
+    for leg, q in q_por_pata.items():
+        for m, p in coms_eslabones_local(q, 'left' in leg):
+            acc = acc + m * a_marco_cuerpo(p, leg); masa += m
+    return acc / masa, masa
+
+
+def _casco_convexo(pts):
+    pts = sorted(map(tuple, pts))
+    def cruz(o,a,b): return (a[0]-o[0])*(b[1]-o[1]) - (a[1]-o[1])*(b[0]-o[0])
+    inf, sup = [], []
+    for p in pts:
+        while len(inf) >= 2 and cruz(inf[-2], inf[-1], p) <= 0: inf.pop()
+        inf.append(p)
+    for p in reversed(pts):
+        while len(sup) >= 2 and cruz(sup[-2], sup[-1], p) <= 0: sup.pop()
+        sup.append(p)
+    return inf[:-1] + sup[:-1]
+
+
+def margen_estabilidad(com_xy, pies_xy):
+    if len(pies_xy) < 3: return -1.0
+    h = _casco_convexo(pies_xy); mejor = 1e9
+    for i in range(len(h)):
+        a, b = np.array(h[i]), np.array(h[(i+1)%len(h)]); e = b - a
+        mejor = min(mejor, (e[0]*(com_xy[1]-a[1]) - e[1]*(com_xy[0]-a[0]))/np.linalg.norm(e))
+    return float(mejor)
+
+
+def reparto_cargas(pies_xy, com_xy, peso):
+    n = len(pies_xy); activos = list(range(n)); F = np.zeros(n)
+    while activos:
+        A = np.array([[1.0]*len(activos),
+                      [pies_xy[i][0] for i in activos],
+                      [pies_xy[i][1] for i in activos]])
+        b = np.array([peso, peso*com_xy[0], peso*com_xy[1]])
+        f = np.linalg.pinv(A) @ b
+        if np.all(f >= -1e-9) or len(activos) <= 2:
+            F[:] = 0.0
+            for k, i in enumerate(activos): F[i] = max(0.0, f[k])
+            return F
+        activos.pop(int(np.argmin(f)))
+    return np.full(n, peso/max(n,1))
+
+
+def postura_nominal(dx):
+    nominal, q_nom = {}, {}
+    for leg in ['front left','front right','rear left','rear right']:
+        left = 'left' in leg
+        p0 = a_marco_cuerpo(cinematica_directa(0.0,0.0,0.0,left), leg)
+        nominal[leg] = np.array([MOUNT_TRANSLATION[leg][0] + dx, p0[1], -ALTURA_CUERPO])
+        q_nom[leg] = cinematica_inversa(cuerpo_a_local(nominal[leg], leg), [0.,0.,0.], left)
+    return nominal, q_nom
+
+
+def centrar_postura():
+    if DX_NOMINAL is not None: return DX_NOMINAL
+    dx = 0.0
+    for _ in range(6):
+        nominal, q_nom = postura_nominal(dx)
+        com, _ = com_robot_cuerpo(q_nom)
+        dx += com[0] - float(np.mean([p[0] for p in nominal.values()]))
+    return dx
+
+
+def calcular_sway(nominal, q_nom):
+    legs = list(nominal.keys()); com0, _ = com_robot_cuerpo(q_nom)
+    sway, margenes = {}, {}
+    for L in legs:
+        apoyo = [nominal[l][:2] for l in legs if l != L]
+        d = com0[:2] - np.mean(apoyo, axis=0); d = d/np.linalg.norm(d)
+        elegido, m_ok = np.zeros(2), margen_estabilidad(com0[:2], apoyo)
+        for mag in np.arange(0.0, SWAY_MAX+1e-9, 0.002):
+            dl = d * mag
+            pies = {l: nominal[l] + np.array([dl[0], dl[1], ALTURA_PASO if l==L else 0.0]) for l in legs}
+            try: q = {l: cinematica_inversa(cuerpo_a_local(pies[l], l), q_nom[l], 'left' in l) for l in legs}
+            except ValueError: break
+            com, _ = com_robot_cuerpo(q)
+            m_ok = margen_estabilidad(com[:2], [pies[l][:2] for l in legs if l != L])
+            elegido = dl
+            if m_ok >= MARGEN_ESTABILIDAD: break
+        sway[L], margenes[L] = elegido, m_ok
+    return sway, margenes
+
+
+#  MODO NPZ
+def cargar_ruta_resultante_npz(npz_path, n_puntos=100):
+    data = np.load(npz_path)
+    ruta = data['vertices_opt'] if 'vertices_opt' in data else data[data.files[0]]
+    if ruta.shape[0] != n_puntos:
+        io = np.linspace(0, ruta.shape[0]-1, ruta.shape[0]); inew = np.linspace(0, ruta.shape[0]-1, n_puntos)
+        return np.column_stack([np.interp(inew, io, ruta[:,k]) for k in range(3)])
+    return ruta
+
+
+def generar_trayectoria_desde_npz(npz_path, n_puntos, escala=ESCALA_NPZ):
+    ruta = cargar_ruta_resultante_npz(npz_path, n_puntos=n_puntos)
+    ruta = ruta - np.mean(ruta, axis=0)
+    x, y, z = ruta[:,0], ruta[:,1], ruta[:,2]
+    return escala * np.column_stack([x, z, y])
+
+
+def generar_trayectoria(tipo, n_puntos):
+    FE = 40.0
+    if tipo == 'lissajous':
+        t = np.linspace(0, 2*np.pi, n_puntos); x,y,z = np.sin(2*t), np.sin(3*t), np.cos(t)
+    elif tipo == 'helice':
+        t = np.linspace(0, 2*np.pi, n_puntos); x,y,z = np.cos(t), np.sin(t), np.linspace(0,1,n_puntos)
+    elif tipo == 'circulo':
+        t = np.linspace(0, 2*np.pi, n_puntos); x,y = np.cos(t), np.sin(t); z = 0.5*x+0.2*y
+    elif tipo == 'espiral':
+        t = np.linspace(0, 4*np.pi, n_puntos); r = np.linspace(0.1,1,n_puntos)
+        x,y,z = r*np.cos(t), r*np.sin(t), np.linspace(0,1,n_puntos)
+    else:
+        t = np.linspace(0, 2*np.pi, n_puntos); x,y,z = np.cos(t), np.sin(2*t)/2, np.sin(t)
+    return np.round(np.stack([x,y,z],-1)*FE)/1000.0
+
+
+def espejear(traj):
+    esp = traj.copy(); esp[:,0] = -esp[:,0]; return esp
+
+
+def calcular_rmse(planeada, realizada, n_ref=N_REF_RMSE):
+    n = planeada.shape[0]; idx = np.linspace(0, n-1, n_ref).astype(int)
+    diff = realizada[idx] - planeada[idx]
+    return np.sqrt(np.mean(np.sum(diff**2, axis=1))), idx
+
+
+def crear_rastro_webots(robot, def_name, color_rgb, punto_inicial, n_puntos):
+    x0,y0,z0 = punto_inicial
+    pts = " ".join(f"{x0:.4f} {y0:.4f} {z0:.4f}" for _ in range(n_puntos+1))
+    idx = " ".join(f"{i} {i+1} -1" for i in range(n_puntos))
+    r,g,b = color_rgb
+    vrml = (f"DEF {def_name} Shape {{\n appearance Appearance {{ material Material "
+            f"{{ diffuseColor {r} {g} {b} emissiveColor {r} {g} {b} }} }}\n"
+            f" geometry IndexedLineSet {{ coord Coordinate {{ point [ {pts} ] }} "
+            f"coordIndex [ {idx} ] }}\n castShadows FALSE }}\n")
+    robot.getRoot().getField('children').importMFNodeFromString(-1, vrml)
+    nodo = robot.getFromDef(def_name)
+    coord = nodo.getField('geometry').getSFNode().getField('coord').getSFNode()
+    return coord.getField('point')
+
+
+def actualizar_rastro(point_field, indice, punto_mundo):
+    point_field.setMFVec3f(indice, [float(punto_mundo[0]), float(punto_mundo[1]), float(punto_mundo[2])])
+
+
+def crear_figura(leg_names, planeadas, neutral):
+    plt.ion(); fig = plt.figure(figsize=(10,8)); ax = fig.add_subplot(111, projection='3d')
+    orden = ['front left','front right','rear right','rear left','front left']
+    esq = np.array([MOUNT_TRANSLATION[p] for p in orden])
+    ax.plot(esq[:,0], esq[:,1], esq[:,2], 'k-', linewidth=2, label='Cuerpo')
+    artistas = {}
+    for leg in leg_names:
+        color = COLORES[leg]
+        tpl = neutral[leg] + planeadas[leg]
+        tp = np.array([a_marco_cuerpo(p, leg) for p in tpl])
+        ax.plot(tp[:,0], tp[:,1], tp[:,2], '--', color=color, alpha=0.6, label=f'{LEG_KEY[leg]} planeada')
+        bc = a_marco_cuerpo(np.zeros(3), leg); pc = a_marco_cuerpo(neutral[leg], leg)
+        wf, = ax.plot([bc[0],pc[0]], [bc[1],pc[1]], [bc[2],pc[2]], color=color, marker='o', linewidth=2)
+        rl, = ax.plot([], [], [], '-', color=color, alpha=0.9)
+        artistas[leg] = {'wireframe': wf, 'realizada': rl, 'traj_p': tp}
+    ax.set_xlabel('X'); ax.set_ylabel('Y'); ax.set_zlabel('Z')
+    ax.set_title('Spot: trayectorias NPZ'); ax.legend(loc='upper left', fontsize=6, ncol=2)
+    plt.tight_layout(); fig.canvas.draw(); plt.pause(PAUSA_GRAFICO)
+    return fig, ax, artistas
+
+
+def actualizar_figura(artistas, leg_name, ph, pr, pp, real_hasta):
+    bc = a_marco_cuerpo(np.zeros(3), leg_name)
+    p1 = a_marco_cuerpo(ph, leg_name); p2 = a_marco_cuerpo(pr, leg_name); p3 = a_marco_cuerpo(pp, leg_name)
+    pts = np.array([bc,p1,p2,p3]); wf = artistas[leg_name]['wireframe']
+    wf.set_data(pts[:,0], pts[:,1]); wf.set_3d_properties(pts[:,2])
+    if len(real_hasta) > 0:
+        tr = np.array([a_marco_cuerpo(p, leg_name) for p in real_hasta])
+        rl = artistas[leg_name]['realizada']
+        rl.set_data(tr[:,0], tr[:,1]); rl.set_3d_properties(tr[:,2])
+
+
+def main_npz():
+    robot = Supervisor(); spot = SpotRobot(robot); self_node = robot.getSelf()
+    neutral = {l: cinematica_directa(0.,0.,0., 'left' in l) for l in spot.leg_names}
+    try:
+        puntos = generar_trayectoria_desde_npz(NPZ_PATH, N_PUNTOS, escala=ESCALA_NPZ)
+    except Exception as e:
+        print(f"Error NPZ ({e}), uso circulo."); puntos = generar_trayectoria('circulo', N_PUNTOS)
+    traj_FR = puntos.copy(); traj_FL = puntos.copy()
+    traj_RL = espejear(traj_FR); traj_RR = espejear(traj_FL)
+    planeadas = {'front right': traj_FR, 'front left': traj_FL, 'rear left': traj_RL, 'rear right': traj_RR}
+    realizadas = {l: [] for l in spot.leg_names}; trazas_abs = {l: [] for l in spot.leg_names}
+    q_init = {l: [0.,0.,0.] for l in spot.leg_names}
+    fig, ax, artistas = crear_figura(spot.leg_names, planeadas, neutral)
+    robot.step(TIME_STEP)
+    rastros = {}
+    for leg in spot.leg_names:
+        p0 = pie_a_mundo(self_node, neutral[leg], leg)
+        rastros[leg] = crear_rastro_webots(robot, f"RASTRO_{LEG_KEY[leg]}", COLORES_RGB[leg], p0, N_PUNTOS)
+    terminado = False
+    for i in range(N_PUNTOS):
+        if terminado: break
+        for leg in spot.leg_names:
+            left = 'left' in leg; obj = neutral[leg] + planeadas[leg][i]
+            try: q = cinematica_inversa(obj, q_init[leg], left)
+            except ValueError: q = np.array(q_init[leg])
+            q_init[leg] = q
+            spot.set_leg(leg, abduction=q[0], rotation=q[1], elbow=q[2])
+        for _ in range(PASOS_ASENTAMIENTO):
+            if robot.step(TIME_STEP) == -1: terminado = True; break
+        if terminado: break
+        for leg in spot.leg_names:
+            left = 'left' in leg
+            v = spot.legs[leg].get_sensor_values()
+            ang = (v.get('abduction', q_init[leg][0]), v.get('rotation', q_init[leg][1]), v.get('elbow', q_init[leg][2]))
+            ph, pr, pp = cinematica_directa(*ang, left=left, puntos_intermedios=True)
+            realizadas[leg].append(pp - neutral[leg]); trazas_abs[leg].append(pp.copy())
+            actualizar_figura(artistas, leg, ph, pr, pp, trazas_abs[leg])
+            actualizar_rastro(rastros[leg], i+1, pie_a_mundo(self_node, pp, leg))
+        fig.canvas.draw_idle(); plt.pause(PAUSA_GRAFICO)
+    for leg in realizadas: realizadas[leg] = np.array(realizadas[leg])
+    print(f"RMSE ({N_REF_RMSE} pts):")
+    idx_ref = None
+    for leg in spot.leg_names:
+        n = min(planeadas[leg].shape[0], realizadas[leg].shape[0])
+        if n == 0: continue
+        rmse, idx_ref = calcular_rmse(planeadas[leg][:n], realizadas[leg][:n])
+        print(f"  {LEG_KEY[leg]}: {rmse:.5f} m")
+    if idx_ref is not None:
+        for leg in spot.leg_names:
+            tp = artistas[leg]['traj_p']; iv = idx_ref[idx_ref < tp.shape[0]]
+            ax.scatter(tp[iv,0], tp[iv,1], tp[iv,2], color=COLORES[leg], marker='x', s=40)
+    fig.canvas.draw(); plt.savefig('spot_trayectorias.png', dpi=150); plt.ioff(); plt.show()
+
+
+#  AUXILIARES CAMINAR
+class PID:
+    def __init__(self, kp, ki, kd, limite_salida, limite_integral=None, tau_d=0.15):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.lim = limite_salida
+        self.lim_i = limite_integral if limite_integral is not None else limite_salida
+        self.tau_d = tau_d; self.reset()
+    def reset(self):
+        self.integral = 0.; self.prev = None; self.d_filt = 0.
+    def update(self, error, dt):
+        d_raw = 0. if self.prev is None else (error - self.prev)/dt
+        self.prev = error
+        alfa = dt/(self.tau_d + dt)
+        self.d_filt += alfa*(d_raw - self.d_filt)
+        s_sin_i = self.kp*error + self.kd*self.d_filt
+        salida = s_sin_i + self.ki*self.integral
+        sat = abs(salida) > self.lim
+        if not (sat and np.sign(error) == np.sign(salida)):
+            self.integral += error*dt
+            self.integral = float(np.clip(self.integral, -self.lim_i, self.lim_i))
+        salida = s_sin_i + self.ki*self.integral
+        return float(np.clip(salida, -self.lim, self.lim))
+
+
+class MarcoReferencia:
+    def __init__(self, origen, direccion, up):
+        self.o = np.asarray(origen, float); self.up = np.asarray(up, float)
+        d = np.asarray(direccion, float); d = d - (d @ self.up)*self.up
+        self.d = d/np.linalg.norm(d); self.lat = np.cross(self.up, self.d)
+    def a_ref(self, p):
+        v = np.asarray(p, float) - self.o
+        return np.array([v@self.d, v@self.lat, v@self.up])
+
+
+def detectar_vertical(robot, self_node):
+    try:
+        wi = robot.getRoot().getField('children').getMFNode(0)
+        cs = wi.getField('coordinateSystem').getSFString().upper()
+        if cs == 'ENU': return np.array([0.,0.,1.])
+        if cs in ('NUE','EUN'): return np.array([0.,1.,0.])
+    except Exception: pass
+    R = np.array(self_node.getOrientation(), float).reshape(3,3)
+    k = int(np.argmax(np.abs(R[:,2]))); up = np.zeros(3); up[k] = np.sign(R[k,2]); return up
+
+
+def leer_estado(self_node):
+    pos = np.array(self_node.getPosition(), float)
+    R = np.array(self_node.getOrientation(), float).reshape(3,3)
+    try: com = np.array(self_node.getCenterOfMass(), float)
+    except Exception: com = pos.copy()
+    return pos, R, com
+
+
+def actitud_y_rumbo(R, up, marco):
+    u_b = R.T @ up
+    pitch = math.asin(float(np.clip(-u_b[0], -1., 1.)))
+    roll = math.atan2(u_b[1], u_b[2])
+    f = R[:,0]; f_h = f - (f@up)*up; f_h /= (np.linalg.norm(f_h)+1e-12)
+    psi = math.atan2(f_h@marco.lat, f_h@marco.d)
+    return roll, pitch, psi
+
+
+def perfil_elevacion(s):
+    if PERFIL_ELEVACION == 'semiseno': return max(0.0, math.sin(math.pi*s))
+    return 0.5*(1.0 - math.cos(2.0*math.pi*s))
+
+
+class Marcha:
+    def __init__(self, nominal, sway):
+        self.nom = nominal; self.sway = sway
+        self.x = {l: 0. for l in nominal}; self.x_ini = {l: 0. for l in nominal}
+        self.y = {l: 0. for l in nominal}; self.y_ini = {l: 0. for l in nominal}
+        self.en_bal = {l: False for l in nominal}
+        self.sw = 1.0 - DUTY; self.hueco = max(0.02, 0.25 - self.sw)
+    def estado(self):
+        return dict(x=dict(self.x), x_ini=dict(self.x_ini), y=dict(self.y),
+                    y_ini=dict(self.y_ini), en_bal=dict(self.en_bal))
+    def restaurar(self, e):
+        self.x, self.x_ini = dict(e['x']), dict(e['x_ini'])
+        self.y, self.y_ini = dict(e['y']), dict(e['y_ini'])
+        self.en_bal = dict(e['en_bal'])
+    def _peso_sway(self, u):
+        sw, g = self.sw, self.hueco
+        ext = min(SWAY_EXTRA*sw, 0.5*sw); L = g + 2.0*ext
+        v = u if u < 0.5 else u - 1.0
+        if v < -(g+ext): return 0.0
+        if v <= ext: return 0.5*(1.0 - math.cos(math.pi*(v+g+ext)/L))
+        if v <= sw-ext: return 1.0
+        if v < sw+g+ext: return 0.5*(1.0 + math.cos(math.pi*(v-(sw-ext))/L))
+        return 0.0
+    def paso(self, t, dt, S, omega, rampa, c_roll, c_pitch):
+        obj, info = {}, {}
+        fases = {l: (t/T_CICLO - FASE_PATA[l]) % 1.0 for l in self.nom}
+        sway = np.zeros(2)
+        for l in self.nom: sway += self._peso_sway(fases[l])*self.sway[l]
+        sway *= min(1.0, 3.0*rampa)
+        x_lim = max(0.11, 0.9*(LARGO_PASO*1.5)/2.0)
+        T_ap = DUTY*T_CICLO
+        for leg in self.nom:
+            left = 'left' in leg
+            u = fases[leg]
+            y_i, x_i = self.nom[leg][1], self.nom[leg][0]
+            S_i = max(0.0, S - omega*y_i*T_ap)
+            vy_i = -omega*x_i
+            if u < self.sw:
+                s = u/self.sw
+                if not self.en_bal[leg]:
+                    self.en_bal[leg] = True
+                    self.x_ini[leg], self.y_ini[leg] = self.x[leg], self.y[leg]
+                ease = 0.5*(1.0 - math.cos(math.pi*s))
+                T_sw = self.sw*T_CICLO
+                self.x[leg] = (self.x_ini[leg] + (S_i/2.0 - self.x_ini[leg])*ease
+                               - (S_i/T_ap)*T_sw*(s - ease))
+                self.y[leg] = (self.y_ini[leg] + (-vy_i*T_ap/2.0 - self.y_ini[leg])*ease
+                               + vy_i*T_sw*(s - ease))
+                z = ALTURA_PASO * rampa**2 * perfil_elevacion(s); swing = True
+            else:
+                self.en_bal[leg] = False
+                self.x[leg] -= S_i/T_ap*dt; self.y[leg] += vy_i*dt
+                z = 0.0; swing = False
+            self.x[leg] = float(np.clip(self.x[leg], -x_lim, x_lim))
+            self.y[leg] = float(np.clip(self.y[leg], -Y_LIM_GIRO, Y_LIM_GIRO))
+            dz = (c_roll if left else -c_roll) + (-c_pitch if 'front' in leg else c_pitch)
+            p = self.nom[leg] + np.array([self.x[leg]+sway[0], self.y[leg]+sway[1], z+dz])
+            obj[leg] = p; info[leg] = dict(u=u, swing=swing, x=self.x[leg], y=self.y[leg], z=z)
+        return obj, info
+
+
+#  DINÁMICA
+def jacobiano_pie(q, left, h=1e-6):
+    J = np.zeros((3,3))
+    for k in range(3):
+        qp, qm = np.array(q, float), np.array(q, float)
+        qp[k] += h; qm[k] -= h
+        J[:,k] = (cinematica_directa(*qp, left) - cinematica_directa(*qm, left)) / (2*h)
+    return J
+
+
+class DinamicaPata:
+    def __init__(self, leg_name):
+        self.left = 'left' in leg_name
+        self.P = cuad.params_leg_reales(self.left)
+        self.q_prev = None; self.qd_prev = np.zeros(3); self.qdd_f = np.zeros(3)
+    def torque(self, q, dt, fuerza_apoyo):
+        q = np.asarray(q, float)
+        qd = np.zeros(3) if self.q_prev is None else (q - self.q_prev)/dt
+        qd_f = 0.5*qd + 0.5*self.qd_prev
+        qdd = (qd_f - self.qd_prev)/dt
+        self.qdd_f = 0.5*qdd + 0.5*self.qdd_f
+        self.q_prev, self.qd_prev = q.copy(), qd_f
+        tau_din = cuad.dinamica_inversa(q, qd_f, self.qdd_f, self.P, con_friccion=False)
+        F_local = MOUNT_ROTATION.T @ np.array([0., 0., fuerza_apoyo])
+        return tau_din - jacobiano_pie(q, self.left).T @ F_local
+
+
+#  TRAZAS WEBOTS
+class TrazaWebots:
+    def __init__(self, robot, def_name, color_rgb, punto_inicial, n_max):
+        x0,y0,z0 = punto_inicial
+        pts = " ".join(f"{x0:.4f} {y0:.4f} {z0:.4f}" for _ in range(n_max+1))
+        idx = " ".join("0 0 -1" for _ in range(n_max))
+        r,g,b = color_rgb
+        vrml = (f"DEF {def_name} Shape {{\n appearance Appearance {{ material Material "
+                f"{{ diffuseColor {r} {g} {b} emissiveColor {r} {g} {b} }} }}\n"
+                f" geometry IndexedLineSet {{ coord Coordinate {{ point [ {pts} ] }} "
+                f"coordIndex [ {idx} ] }}\n castShadows FALSE }}\n")
+        robot.getRoot().getField('children').importMFNodeFromString(-1, vrml)
+        nodo = robot.getFromDef(def_name)
+        geom = nodo.getField('geometry').getSFNode()
+        self.points = geom.getField('coord').getSFNode().getField('point')
+        self.index  = geom.getField('coordIndex')
+        self.n = 0; self.n_max = n_max
+    def agregar(self, p):
+        if self.n >= self.n_max: return False
+        self.n += 1
+        self.points.setMFVec3f(self.n, [float(p[0]), float(p[1]), float(p[2])])
+        self.index.setMFInt32(3*(self.n-1), self.n-1)
+        self.index.setMFInt32(3*(self.n-1)+1, self.n)
+        return True
+
+
+#  FIGURAS CAMINAR
+def crear_figura_caminar(leg_names, L_ref, objetivo=None):
+    plt.ion(); fig = plt.figure(figsize=(11,7)); ax = fig.add_subplot(111, projection='3d')
+    if objetivo is None:
+        ax.plot([0, L_ref], [0, 0], [0, 0], 'r--', linewidth=1.5, label='Linea recta ideal')
+    else:
+        ax.plot([0, objetivo[0]], [0, objetivo[1]], [0, 0], 'r--', linewidth=1.5, label='Línea al destino')
+        ax.scatter([objetivo[0]], [objetivo[1]], [0], color='r', s=60, marker='x', label='Destino')
+    lineas = {}
+    for leg in leg_names:
+        lineas[leg], = ax.plot([], [], [], '-', color=COLORES[leg], alpha=0.8, linewidth=1,
+                               label=f'Pie {LEG_KEY[leg]}')
+    lineas['com'], = ax.plot([], [], [], 'k-', linewidth=2.5, label='CoG')
+    lineas['com_ground'], = ax.plot([], [], [], '-', color='gray', linewidth=1.2, label='CoG proyectado')
+    ax.set_xlabel('Avance [m]'); ax.set_ylabel('Lateral (izq +) [m]'); ax.set_zlabel('Vertical [m]')
+    ax.set_title('Spot caminando: CoG vs linea recta ideal')
+    ax.legend(loc='upper left', fontsize=7, ncol=2); plt.tight_layout()
+    fig.canvas.draw(); plt.pause(PAUSA_GRAFICO)
+    return fig, ax, lineas
+
+
+def _set_line3d(line, arr):
+    arr = np.asarray(arr)
+    if len(arr) == 0: return
+    line.set_data(arr[:,0], arr[:,1]); line.set_3d_properties(arr[:,2])
+
+
+def actualizar_figura_caminar(ax, lineas, com_ref, pies_ref, L_ref, lim=None):
+    _set_line3d(lineas['com'], com_ref)
+    g = np.array(com_ref).copy(); g[:,2] = 0.0
+    _set_line3d(lineas['com_ground'], g)
+    for leg, arr in pies_ref.items(): _set_line3d(lineas[leg], arr)
+    if lim is not None:      # ruta a un punto: límites fijos x/y cubriendo inicio y destino
+        (x0, x1), (y0, y1) = lim
+        ax.set_xlim(x0, x1); ax.set_ylim(y0, y1); ax.set_zlim(-0.55, 0.15)
+        dx_, dy_ = x1 - x0, y1 - y0
+        ax.set_box_aspect((dx_, dy_, 0.7*max(dx_, dy_)/2.0)); return
+    xmax = max(L_ref*0.25, float(np.max(np.array(com_ref)[:,0])) + 0.3)
+    ax.set_xlim(-0.3, xmax); ax.set_ylim(-0.35, 0.35); ax.set_zlim(-0.55, 0.15)
+    ax.set_box_aspect((xmax+0.3, 0.7*(xmax+0.3)/3.0+0.35, 0.7*(xmax+0.3)/3.0+0.35))
+
+
+def graficar_resultados(log, leg_names, L_ref, fig3d, ax3d, lineas3d, tau_max):
+    t = np.array(log['t']); com_ref = np.array(log['com_ref']); e_lat = com_ref[:,1]
+    psi = np.array(log['psi']); psi_ref = np.array(log['psi_ref'])
+    u = np.array(log['u']); roll = np.array(log['roll']); pitch = np.array(log['pitch'])
+    margen = np.array(log['margen'])
+    pies_ref = {l: np.array(log['pie_ref'][l]) for l in leg_names}
+    actualizar_figura_caminar(ax3d, lineas3d, com_ref, pies_ref, L_ref)
+    ax3d.scatter(*com_ref[0], color='green', s=40, label='Inicio')
+    ax3d.scatter(*com_ref[-1], color='red', s=40, label='Fin')
+    rms = math.sqrt(float(np.mean(e_lat**2)))
+    ax3d.set_title(f'RMS lateral = {rms*1000:.1f} mm, max = {np.max(np.abs(e_lat))*1000:.1f} mm')
+    fig3d.canvas.draw()
+    fig3d.savefig(os.path.join(CARPETA_SALIDA, 'spot_caminar_3d.png'), dpi=150)
+    fig2, axs = plt.subplots(4, 2, figsize=(12,12), sharex=True)
+    axs[0,0].plot(t, e_lat*1000, color='0.65', label='CoG (con balanceo)')
+    axs[0,0].plot(t, np.array(log['e_ctrl'])*1000, 'k', lw=2, label='promedio por ciclo')
+    axs[0,0].axhline(0, color='r', ls='--'); axs[0,0].legend(fontsize=7)
+    axs[0,0].set_ylabel('Lateral CoG [mm]'); axs[0,0].set_title('CoG vs linea recta')
+    axs[0,1].plot(t, np.degrees(psi), label='rumbo real'); axs[0,1].plot(t, np.degrees(psi_ref), '--', label='deseado')
+    axs[0,1].set_ylabel('Rumbo [deg]'); axs[0,1].legend(); axs[0,1].set_title('PID externo -> rumbo')
+    axs[1,0].plot(t, u, 'm'); axs[1,0].set_ylabel('u'); axs[1,0].set_title('PID interno -> paso diferencial')
+    axs[1,1].plot(t, np.degrees(roll), label='roll'); axs[1,1].plot(t, np.degrees(pitch), label='pitch')
+    axs[1,1].set_ylabel('Actitud [deg]'); axs[1,1].legend(); axs[1,1].set_title('Estabilidad de actitud')
+    axs[2,0].plot(t, margen*1000, 'g'); axs[2,0].axhline(0, color='r', ls='--')
+    axs[2,0].set_ylabel('Margen [mm]'); axs[2,0].set_title('Margen de estabilidad')
+    tot = np.zeros(len(t))
+    for leg in leg_names:
+        c = np.array(log['carga'][leg]); tot += c
+        axs[2,1].plot(t, c, color=COLORES[leg], label=LEG_KEY[leg])
+    axs[2,1].plot(t, tot, 'k:', label=f'suma ({MASA_ROBOT*G:.0f} N)')
+    axs[2,1].set_ylabel('Carga vertical [N]'); axs[2,1].legend(ncol=5, fontsize=7)
+    axs[2,1].set_title('Reparto de peso por pata')
+    for leg in leg_names:
+        obj = np.array(log['obj_cuerpo'][leg])
+        axs[3,0].plot(t, np.array(log['z_perfil'][leg]), color=COLORES[leg], label=LEG_KEY[leg])
+        axs[3,1].plot(t, obj[:,0]-log['nominal'][leg][0], color=COLORES[leg], label=LEG_KEY[leg])
+    axs[3,0].axhline(0, color='k', lw=0.5); axs[3,0].set_ylabel('Altura [m]'); axs[3,0].legend(ncol=4, fontsize=7)
+    axs[3,0].set_title(f'Elevacion ({PERFIL_ELEVACION})'); axs[3,0].set_xlabel('t [s]')
+    axs[3,1].set_ylabel('Avance pie [m]'); axs[3,1].set_xlabel('t [s]'); axs[3,1].set_title('Avance')
+    fig2.tight_layout(); fig2.savefig(os.path.join(CARPETA_SALIDA, 'spot_caminar_control.png'), dpi=150)
+    figs = [fig3d, fig2]
+    t0 = min(2.0*T_CICLO, max(0.0, t[-1]-T_CICLO)); sel = (t >= t0) & (t <= t0+T_CICLO)
+    if sel.sum() > 3:
+        fig2b, (a1, a2) = plt.subplots(2, 1, figsize=(10,7), sharex=True)
+        for leg in leg_names:
+            obj = np.array(log['obj_cuerpo'][leg])
+            a1.plot(t[sel]-t0, np.array(log['z_perfil'][leg])[sel]*1000, color=COLORES[leg], lw=2, label=LEG_KEY[leg])
+            a2.plot(t[sel]-t0, (obj[sel,0]-log['nominal'][leg][0])*1000, color=COLORES[leg], lw=2, label=LEG_KEY[leg])
+        a1.axhline(0, color='k', lw=1); a1.set_ylim(-0.05*ALTURA_PASO*1000, 1.15*ALTURA_PASO*1000)
+        a1.set_ylabel('Altura [mm]'); a1.legend(ncol=4)
+        a1.set_title(f'Un ciclo T={T_CICLO}s duty={DUTY}')
+        a2.set_ylabel('Avance pie [mm]'); a2.set_xlabel('t [s]'); a2.set_title('Avance senoidal+lineal')
+        fig2b.tight_layout(); fig2b.savefig(os.path.join(CARPETA_SALIDA, 'spot_perfil_senoidal.png'), dpi=150)
+        figs.append(fig2b)
+    if log['tau_model'] and len(log['tau_model'][leg_names[0]]) > 0:
+        fig3, axd = plt.subplots(2, 2, figsize=(12,8), sharex=True)
+        nombres = ['abduccion','rotacion','codo']
+        for ax, leg in zip(axd.ravel(), leg_names):
+            tm = np.array(log['tau_model'][leg]); tf = np.array(log['tau_meas'][leg])
+            for j in range(3):
+                l, = ax.plot(t, tm[:,j], label=f'{nombres[j]} (mod)')
+                if np.isfinite(tf[:,j]).any(): ax.plot(t, tf[:,j], ':', color=l.get_color(), alpha=0.6)
+            ax.axhline(tau_max, color='r', ls='--'); ax.axhline(-tau_max, color='r', ls='--')
+            ax.set_title(f'Pata {LEG_KEY[leg]}'); ax.set_ylabel('tau [N*m]')
+        axd[1,0].set_xlabel('t [s]'); axd[1,1].set_xlabel('t [s]'); axd[0,0].legend(fontsize=7)
+        fig3.tight_layout(); fig3.savefig(os.path.join(CARPETA_SALIDA, 'spot_caminar_dinamica.png'), dpi=150)
+        figs.append(fig3)
+    return figs
+
+
+#  DIAGNÓSTICO DINÁMICA
+def _suavizar(x, n):
+    x = np.asarray(x, float)
+    if n <= 1 or len(x) < n: return x
+    pad = n//2; xp = np.pad(x, ((pad,pad),(0,0)), mode='edge')
+    k = np.ones(n)/n
+    return np.stack([np.convolve(xp[:,j], k, mode='valid') for j in range(x.shape[1])], axis=1)
+
+
+def _derivadas(q, dt, n_suav=5):
+    qs = _suavizar(q, n_suav); qd = np.gradient(qs, dt, axis=0)
+    qdd = _suavizar(np.gradient(qd, dt, axis=0), 3)
+    return qs, qd, qdd
+
+
+def dinamica_libre(q, qd, qdd, left):
+    P = cuad.params_leg_reales(left)
+    return np.array([cuad.dinamica_inversa(q[i], qd[i], qdd[i], P, con_friccion=False) for i in range(len(q))])
+
+
+def fuerza_contacto(q, tau_libre, tau_med, left):
+    F = np.full((len(q), 3), np.nan)
+    for i in range(len(q)):
+        J = jacobiano_pie(q[i], left)
+        if abs(np.linalg.det(J)) < 1e-6: continue
+        F[i] = MOUNT_ROTATION @ np.linalg.solve(J.T, tau_libre[i] - tau_med[i])
+    return F
+
+
+def analisis_dinamico(log, estat, legs, dt, tau_max, peso):
+    t = np.array(log['t']); n = {1:'abduccion',2:'rotacion',3:'codo'}; out = {}
+    print("\n===== DIAGNOSTICO DINAMICA =====")
+    if estat is not None and len(estat['q'][legs[0]]) > 3:
+        print("A) DE PIE Y QUIETO:")
+        q_m = {l: np.mean(estat['q'][l], axis=0) for l in legs}
+        tau_m = {l: np.mean(estat['tau'][l], axis=0) for l in legs}
+        com, _ = com_robot_cuerpo(q_m)
+        pies = {l: a_marco_cuerpo(cinematica_directa(*q_m[l], left='left' in l), l) for l in legs}
+        Fz_mod = reparto_cargas([pies[l][:2] for l in legs], com[:2], peso)
+        sumF = np.zeros(3)
+        print("   pata | tau med | tau modelo | F inf (Fx,Fy,Fz) | Fz mod")
+        for i, l in enumerate(legs):
+            left = 'left' in l; P = cuad.params_leg_reales(left)
+            tl = np.array(cuad.dinamica_inversa(q_m[l], np.zeros(3), np.zeros(3), P, con_friccion=False))
+            J = jacobiano_pie(q_m[l], left)
+            tau_mod = tl - J.T @ (MOUNT_ROTATION.T @ np.array([0.,0.,Fz_mod[i]]))
+            F = MOUNT_ROTATION @ np.linalg.solve(J.T, tl - tau_m[l]); sumF += F
+            print(f"   {LEG_KEY[l]} | {tau_m[l][0]:7.1f} {tau_m[l][1]:7.1f} {tau_m[l][2]:7.1f} | "
+                  f"{tau_mod[0]:7.1f} {tau_mod[1]:7.1f} {tau_mod[2]:7.1f} | "
+                  f"{F[0]:7.1f} {F[1]:7.1f} {F[2]:7.1f} | {Fz_mod[i]:6.1f}")
+        print(f"   SUMA F: Fx={sumF[0]:+.1f} Fy={sumF[1]:+.1f} Fz={sumF[2]:+.1f} N (peso={peso:.1f})")
+        out['estatica_sumF'] = sumF
+    print("B) PATA EN EL AIRE:")
+    todos_m, todos_d = {1:[],2:[],3:[]}, {1:[],2:[],3:[]}
+    qdd_all = []; datos = {}
+    for l in legs:
+        left = 'left' in l
+        q = np.array(log['q_real'][l]); tm = np.array(log['tau_meas'][l])
+        qs, qd, qdd = _derivadas(q, dt); tl = dinamica_libre(qs, qd, qdd, left)
+        z = np.array(log['z_perfil'][l]); datos[l] = dict(q=qs, tau_libre=tl, tau_med=tm, z=z)
+        qdd_all.append(np.abs(qdd[t > 2*T_CICLO]))
+        sw = (z > 0.025) & (t > 2*T_CICLO)
+        if sw.sum() < 8 or not np.isfinite(tm[sw]).all(): continue
+        for j in (1,2,3):
+            m, d = tm[sw,j-1], tl[sw,j-1]; todos_m[j].append(m); todos_d[j].append(d)
+            k = float(np.dot(m,d)/max(np.dot(d,d),1e-9))
+            c = float(np.corrcoef(m,d)[0,1]) if np.std(m)>1e-9 and np.std(d)>1e-9 else float('nan')
+            print(f"   {LEG_KEY[l]} {n[j]:10s} | rms={np.sqrt(np.mean(m**2)):6.1f} {np.sqrt(np.mean(d**2)):6.1f} "
+                  f"err={np.sqrt(np.mean((m-d)**2)):6.1f} | corr={c:5.2f} k={k:6.2f}")
+    out['swing_stats'] = {j: (np.concatenate(todos_m[j]) if todos_m[j] else np.array([]),
+                              np.concatenate(todos_d[j]) if todos_d[j] else np.array([])) for j in (1,2,3)}
+    print("C) PATA EN APOYO:")
+    Fest, ok = {}, (t > 2*T_CICLO)
+    trans = np.zeros(len(t), dtype=bool)
+    for l in legs:
+        zl = np.array(log['z_perfil'][l])
+        trans |= (zl > 1e-6) & (zl <= 0.025)
+    trans = np.convolve(trans.astype(float), np.ones(7), mode='same') > 0
+    ok_s = ok & ~trans; sumF = np.zeros((len(t),3))
+    for l in legs:
+        d = datos[l]
+        F = fuerza_contacto(d['q'], d['tau_libre'], d['tau_med'], 'left' in l)
+        apoyo = d['z'] <= ALTURA_MIN_AIRE; F[~apoyo] = 0.; F = np.nan_to_num(F)
+        Fest[l] = F; sumF += F
+        h = np.hypot(F[apoyo & ok,0], F[apoyo & ok,1])
+        if h.size:
+            print(f"   {LEG_KEY[l]}: Fz={np.mean(F[apoyo & ok, 2]):6.1f} |H| media={np.mean(h):6.1f} p95={np.percentile(h,95):6.1f}")
+    print(f"   SUMA: Fz={np.mean(sumF[ok_s,2]):.1f}+-{np.std(sumF[ok_s,2]):.1f} "
+          f"| Fx={np.mean(sumF[ok_s,0]):+.1f} | Fy={np.mean(sumF[ok_s,1]):+.1f}")
+    out['F_est'] = Fest
+    print("D) SATURACION:")
+    for l in legs:
+        tm = np.array(log['tau_meas'][l])
+        sat = (np.abs(tm) >= 0.98*tau_max).any(axis=1)
+        print(f"   {LEG_KEY[l]}: {100*np.mean(sat[ok]):5.1f}%")
+    qdd99 = np.percentile(np.concatenate(qdd_all), 99, axis=0)
+    print(f"   |qdd| p99: {qdd99}")
+    fig5, ax = plt.subplots(2,2,figsize=(13,9))
+    cj = {1:'tab:blue',2:'tab:orange',3:'tab:green'}
+    for j in (1,2,3):
+        m, d = out['swing_stats'][j]
+        if m.size: ax[0,0].scatter(d, m, s=6, alpha=0.4, color=cj[j], label=n[j])
+    lim = tau_max*1.05
+    ax[0,0].plot([-lim,lim],[-lim,lim],'k--',lw=1)
+    ax[0,0].set_xlabel('tau modelo'); ax[0,0].set_ylabel('tau medido')
+    ax[0,0].set_title('B) Aire'); ax[0,0].legend(fontsize=8)
+    for l in legs:
+        ax[0,1].plot(t, Fest[l][:,2], color=COLORES[l], lw=1, label=LEG_KEY[l])
+        ax[1,0].plot(t, Fest[l][:,0], color=COLORES[l], lw=1, label=LEG_KEY[l])
+        ax[1,1].plot(t, Fest[l][:,1], color=COLORES[l], lw=1, label=LEG_KEY[l])
+    ax[0,1].plot(t, sumF[:,2], 'k', lw=1.5, label='suma'); ax[0,1].axhline(peso, color='r', ls='--', label='peso')
+    ax[0,1].set_title('C) Fz por pata'); ax[0,1].legend(ncol=3, fontsize=7)
+    ax[1,0].set_title('C) Fx'); ax[1,1].set_title('C) Fy')
+    for a in (ax[0,1],ax[1,0],ax[1,1]): a.set_xlabel('t [s]'); a.set_ylabel('F [N]')
+    fig5.tight_layout(); fig5.savefig(os.path.join(CARPETA_SALIDA, 'spot_caminar_diagnostico_dinamica.png'), dpi=150)
+    out['figura'] = fig5
+    return out
+
+
+def velocidad_ajustada(q_obj, q_actual, dt, v_max):
+    if VELOCIDAD_AJUSTADA <= 0: return v_max
+    err = np.abs(np.asarray(q_obj, float) - np.asarray(q_actual, float))
+    return np.clip(VELOCIDAD_AJUSTADA * err / dt, 0.05, v_max)
+
+
+#  PLANIFICADOR (fase 1 modo dinámico)
+class PlanificadorCaminata:
+    def __init__(self, nominal, q_nom, sway, duracion, dt_plan, consigna=None):
+        self.consigna = consigna      # None = recta; dict con arrays S, omega, rampa
+        self.nominal = {l: np.asarray(p, float) for l, p in nominal.items()}
+        self.q_nom   = {l: np.asarray(q, float) for l, q in q_nom.items()}
+        self.sway    = {l: np.asarray(v, float) for l, v in sway.items()}
+        self.legs    = list(nominal.keys())
+        self.dt      = float(dt_plan)
+        self.N       = int(round(duracion/dt_plan)) + 1
+        self.duracion= float(duracion)
+        self.t       = np.linspace(0., self.duracion, self.N)
+        self.p_des   = {l: np.zeros((self.N, 3)) for l in self.legs}
+        self.z_perfil= {l: np.zeros(self.N)     for l in self.legs}
+        self.q_des   = {l: np.zeros((self.N, 3)) for l in self.legs}
+        self.qd_des  = {l: np.zeros((self.N, 3)) for l in self.legs}
+        self.qdd_des = {l: np.zeros((self.N, 3)) for l in self.legs}
+        self.tau_ff  = {l: np.zeros((self.N, 3)) for l in self.legs}
+        self.Fz_des  = {l: np.zeros(self.N)     for l in self.legs}
+        self._ms     = []          # estado de Marcha tras cada muestra (para replanificar)
+        self.ff_hasta = 0
+
+    def _planificar_cartesiana(self, i0=0):
+        marcha = Marcha(self.nominal, self.sway)
+        if i0 > 0:
+            marcha.restaurar(self._ms[i0 - 1])
+        del self._ms[i0:]
+        for i in range(i0, self.N):
+            t = self.t[i]
+            if self.consigna is None:
+                rampa = min(1.0, t / (CICLOS_RAMPA * T_CICLO))
+                rampa = 0.5 * (1.0 - math.cos(math.pi * rampa))
+                S_eff, omega = LARGO_PASO * rampa, 0.0
+            else:
+                S_eff = float(self.consigna['S'][i]); omega = float(self.consigna['omega'][i])
+                rampa = float(self.consigna['rampa'][i])
+            obj, info = marcha.paso(t, self.dt, S_eff, omega, rampa, 0.0, 0.0)
+            for l in self.legs:
+                self.p_des[l][i] = obj[l].copy()
+                self.z_perfil[l][i] = info[l]['z']
+            self._ms.append(marcha.estado())
+
+    def _planificar_articular(self, i0=0):
+        q_prev = {l: (self.q_des[l][i0 - 1].copy() if i0 > 0 else self.q_nom[l].copy())
+                  for l in self.legs}
+        for i in range(i0, self.N):
+            for l in self.legs:
+                try:
+                    q = cinematica_inversa(cuerpo_a_local(self.p_des[l][i], l),
+                                           q_prev[l], 'left' in l)
+                except ValueError:
+                    q = q_prev[l]
+                self.q_des[l][i] = q
+                q_prev[l] = q
+
+    def _derivar(self):
+        for l in self.legs:
+            q = self.q_des[l]
+            qs = _suavizar(q, 5)
+            qd = np.gradient(qs, self.dt, axis=0)
+            qdd = _suavizar(np.gradient(qd, self.dt, axis=0), 3)
+            self.qd_des[l] = qd
+            self.qdd_des[l] = qdd
+
+    def _par_ff(self, peso, i0=0, i1=None):
+        i1 = self.N if i1 is None else min(int(i1), self.N)
+        self.ff_hasta = i1
+        if cuad is None:
+            print("[PLAN] AVISO: cuadrupedo.py no disponible; tau_ff=0."); return
+        for l in self.legs:
+            left = 'left' in l
+            P = cuad.params_leg_reales(left)
+            for i in range(i0, i1):
+                q   = self.q_des[l][i]
+                qd  = self.qd_des[l][i]
+                qdd = self.qdd_des[l][i]
+                tau_din = cuad.dinamica_inversa(q, qd, qdd, P, con_friccion=False)
+                z_local = self.p_des[l][i][2] - self.nominal[l][2]
+                if z_local <= ALTURA_MIN_AIRE:
+                    q_act = {ll: self.q_des[ll][i] for ll in self.legs}
+                    com, _ = com_robot_cuerpo(q_act)
+                    apoyo = [ll for ll in self.legs
+                             if self.p_des[ll][i][2] - self.nominal[ll][2] <= ALTURA_MIN_AIRE]
+                    pies_xy = [self.p_des[ll][i][:2] for ll in apoyo]
+                    Fz_all = reparto_cargas(pies_xy, com[:2], peso)
+                    Fz = float(Fz_all[apoyo.index(l)]) if l in apoyo else 0.0
+                else:
+                    Fz = 0.0
+                self.Fz_des[l][i] = Fz
+                J = jacobiano_pie(q, left)
+                F_local = MOUNT_ROTATION.T @ np.array([0., 0., Fz])
+                self.tau_ff[l][i] = tau_din - J.T @ F_local
+
+    def planificar(self, peso, verbose=True, i_ff=None):
+        """i_ff: hasta qué muestra calcular τ_ff (None = todo). Con replanificación basta ~2 ciclos."""
+        if verbose: print("\n[PLAN] Calculando trayectoria + par feedforward ...")
+        self._planificar_cartesiana()
+        self._planificar_articular()
+        self._derivar()
+        self._par_ff(peso, 0, i_ff)
+        if verbose: self._resumen()
+
+    def _redimensionar(self, N):
+        N_old = self.N
+        m = min(N_old, N)
+        def nuevo(a):
+            b = np.zeros((N,) + a.shape[1:]); b[:m] = a[:m]; return b
+        for nombre in ('p_des', 'z_perfil', 'q_des', 'qd_des', 'qdd_des', 'tau_ff', 'Fz_des'):
+            d = getattr(self, nombre)
+            for l in self.legs: d[l] = nuevo(d[l])
+        self.N = N
+        self.duracion = (N - 1) * self.dt
+        self.t = np.arange(N) * self.dt
+
+    def replanificar(self, i0, consigna, peso, i_ff):
+        """Regenera la marcha desde la muestra i0 con una nueva consigna (S, ω, rampa).
+        Las muestras < i0 no se tocan; el estado de la marcha se restaura del paso i0-1."""
+        self.consigna = consigna
+        self._redimensionar(len(consigna['S']))
+        self._planificar_cartesiana(i0)
+        self._planificar_articular(i0)
+        self._derivar()
+        self._par_ff(peso, i0, i_ff)
+
+    def _resumen(self):
+        print(f"[PLAN] OK: N={self.N} dt={self.dt*1000:.1f} ms dur={self.duracion:.2f} s")
+        for l in self.legs:
+            pico = np.max(np.abs(self.tau_ff[l]), axis=0)
+            print(f"  {LEG_KEY[l]}: |tau_ff|pico = abd={pico[0]:5.2f} rot={pico[1]:5.2f} codo={pico[2]:5.2f} N·m")
+
+    def interpolar(self, t):
+        idx = t / self.dt
+        i = int(np.floor(idx))
+        if i >= self.N - 1:
+            i, alpha = self.N - 2, 1.0
+        else:
+            alpha = idx - i
+        q_des, qd_des, tau_ff = {}, {}, {}
+        for l in self.legs:
+            q_des[l]  = (1 - alpha) * self.q_des[l][i]   + alpha * self.q_des[l][i + 1]
+            qd_des[l] = (1 - alpha) * self.qd_des[l][i]  + alpha * self.qd_des[l][i + 1]
+            tau_ff[l] = (1 - alpha) * self.tau_ff[l][i]  + alpha * self.tau_ff[l][i + 1]
+        return q_des, qd_des, tau_ff
+
+
+#  CONTROLADOR POR PAR PURO (computed torque)
+class ControladorTorque:
+    """
+    Aplica par puro:
+        τ_cmd = τ_ff + Kp·(q_d − q) + Kd·(qd_d − qd)
+    Requiere haber llamado antes a `leg.enable_torque_mode()`.
+    """
+    def __init__(self, spot, kp=KP_TORQUE_DIN, kd=KD_TORQUE_DIN, tau_max=TAU_CMD_MAX_DIN,
+                 alpha=ALPHA_QD_FILTRO):
+        self.spot    = spot
+        self.legs    = spot.leg_names
+        self.kp      = kp
+        self.kd      = kd
+        self.tau_max = tau_max
+        self.alpha   = alpha
+        self._q_prev = {l: None for l in self.legs}
+        self._qd_f   = {l: np.zeros(3) for l in self.legs}
+        #  registro de errores (se llena solo en cada llamada)
+        self.t_err    = []                                  # tiempos [s]
+        self.err_q    = {l: [] for l in self.legs}          # q_des  - q_real   [rad]
+        self.err_qd   = {l: [] for l in self.legs}          # qd_des - qd_real  [rad/s]
+        self.err_tau  = {l: [] for l in self.legs}          # tau_cmd - tau_med [N·m]
+        self._tau_cmd_ult = {l: np.zeros(3) for l in self.legs}
+
+    def leer_q(self, l):
+        v = self.spot.legs[l].get_sensor_values()
+        return np.array([v.get('abduction', 0.0),
+                         v.get('rotation',  0.0),
+                         v.get('elbow',     0.0)])
+
+    def leer_qd(self, l, dt):
+        q = self.leer_q(l)
+        if self._q_prev[l] is None:
+            self._q_prev[l] = q.copy()
+            return np.zeros(3)
+        qd_raw = (q - self._q_prev[l]) / dt
+        self._qd_f[l] = (1 - self.alpha) * self._qd_f[l] + self.alpha * qd_raw
+        self._q_prev[l] = q.copy()
+        return self._qd_f[l].copy()
+
+    def aplicar(self, q_des, qd_des, tau_ff, q_act, qd_act, solo_ff=False, t=None):
+        """Aplica el par y registra el error de seguimiento de cada articulación."""
+        taus = {}
+        if t is not None:
+            self.t_err.append(t)
+        for l in self.legs:
+            e  = q_des[l]  - q_act[l]
+            ed = qd_des[l] - qd_act[l]
+            self.err_q[l].append(e.copy())
+            self.err_qd[l].append(ed.copy())
+            if solo_ff:
+                tau = tau_ff[l].copy()
+            else:
+                tau = tau_ff[l] + self.kp * e + self.kd * ed
+            tau = np.clip(tau, -self.tau_max, self.tau_max)
+            taus[l] = tau
+            self._tau_cmd_ult[l] = tau.copy()
+            self.spot.legs[l].set_torques({
+                'abduction': float(tau[0]),
+                'rotation':  float(tau[1]),
+                'elbow':     float(tau[2])})
+        return taus
+
+    def registrar_tau(self, l, tau_med):
+        """Guarda el error de par: τ_cmd (último aplicado) − τ_med (sensor)."""
+        tm = np.asarray(tau_med, dtype=float).reshape(3)
+        self.err_tau[l].append(self._tau_cmd_ult[l] - tm)
+
+    # - consulta de errores -
+    def historial(self, l, tipo='q'):
+        """Devuelve array (N,3) con el error de la pata l. tipo: 'q' | 'qd' | 'tau'."""
+        d = {'q': self.err_q, 'qd': self.err_qd, 'tau': self.err_tau}[tipo]
+        return np.array(d[l]).reshape(-1, 3)
+
+    def estadisticas(self, l, tipo='q'):
+        """RMS / máx |e| / media por articulación (ignora NaN)."""
+        e = self.historial(l, tipo)
+        if e.size == 0:
+            nan = np.full(3, np.nan); return dict(rms=nan, max=nan, media=nan)
+        return dict(rms=np.sqrt(np.nanmean(e**2, axis=0)),
+                    max=np.nanmax(np.abs(e), axis=0),
+                    media=np.nanmean(e, axis=0))
+
+    def resumen(self):
+        """Imprime tabla de error por pata y articulación."""
+        nombres = ['abducción', 'rotación', 'codo']
+        print("\n===== ERROR DE SEGUIMIENTO (controlador) =====")
+        print("  q: deseada − real [°]   |   τ: cmd − medido [N·m]")
+        for l in self.legs:
+            sq, st = self.estadisticas(l, 'q'), self.estadisticas(l, 'tau')
+            print(f"  {LEG_KEY[l]}")
+            for j, n in enumerate(nombres):
+                print(f"    {n:10s} q: rms={np.degrees(sq['rms'][j]):6.3f}  "
+                      f"max={np.degrees(sq['max'][j]):6.3f}  "
+                      f"media={np.degrees(sq['media'][j]):+7.3f}   |   "
+                      f"τ: rms={st['rms'][j]:6.2f}  max={st['max'][j]:6.2f}")
+        print("   Global (4 patas) ")
+        for j, n in enumerate(nombres):
+            e = np.concatenate([self.historial(l, 'q')[:, j] for l in self.legs])
+            et = np.concatenate([self.historial(l, 'tau')[:, j] for l in self.legs])
+            print(f"    {n:10s} rms(q)={np.degrees(np.sqrt(np.mean(e**2))):6.3f}°  "
+                  f"rms(τ)={np.sqrt(np.nanmean(et**2)):6.2f} N·m")
+
+
+_NOMBRES_J = ['abducción', 'rotación', 'codo']
+_ARCH_J    = ['abduccion', 'rotacion', 'codo']
+
+
+def graficar_por_joint(ctrl, log, legs, tau_max_motor, carpeta=None, guardar=True, sufijo=''):
+    """
+    Una VENTANA por articulación. Dentro, una FILA por pata y 3 columnas:
+      q deseada (—) vs real (--)  |  error q = deseada − real  |  τ_ff, τ_cmd, τ_med
+    """
+    carpeta = carpeta or CARPETA_SALIDA
+    t = np.array(log['t']); figs = []
+    for j, (name, arch) in enumerate(zip(_NOMBRES_J, _ARCH_J)):
+        fig, axs = plt.subplots(len(legs), 3, figsize=(16, 10), sharex=True,
+                                num=f'Joint: {name}', squeeze=False)
+        fig.suptitle(f'Articulación: {name}  (una fila por pata)', fontsize=13)
+        for i, l in enumerate(legs):
+            c, k = COLORES[l], LEG_KEY[l]
+            qd_ = np.array(log['q_des'][l])[:, j];  qr_ = np.array(log['q_real'][l])[:, j]
+            tf_ = np.array(log['tau_ff'][l])[:, j]; tc_ = np.array(log['tau_cmd'][l])[:, j]
+            tm_ = np.array(log['tau_med'][l])[:, j]
+            eq  = ctrl.historial(l, 'q')[:, j];     sq = ctrl.estadisticas(l, 'q')
+            a0, a1, a2 = axs[i]
+            a0.plot(t, qd_, '-',  color=c, alpha=0.5, label='deseada')
+            a0.plot(t, qr_, '--', color=c, alpha=0.95, label='real')
+            a0.set_ylabel(f'{k}\nq [rad]')
+            a1.plot(t[:len(eq)], eq, color=c, lw=0.8,
+                    label=f"rms={sq['rms'][j]:.4f} rad ({np.degrees(sq['rms'][j]):.2f}°)  "
+                          f"max={sq['max'][j]:.4f}")
+            a1.axhline(0, color='k', lw=0.5); a1.set_ylabel('e_q [rad]')
+            a2.plot(t, tf_, ':',  color='gray', alpha=0.8, label='τ_ff')
+            a2.plot(t, tc_, '-',  color=c, alpha=0.6, label='τ_cmd')
+            a2.plot(t, tm_, '--', color='k', alpha=0.7, lw=0.8, label='τ_med')
+            a2.axhline( tau_max_motor, color='r', ls='--', lw=0.7)
+            a2.axhline(-tau_max_motor, color='r', ls='--', lw=0.7)
+            a2.set_ylabel('τ [N·m]')
+            for a in (a0, a1, a2):
+                a.grid(alpha=0.3)
+            a0.legend(fontsize=7, loc='upper right', ncol=2)
+            a1.legend(fontsize=7, loc='upper right')
+            a2.legend(fontsize=7, loc='upper right', ncol=3)
+            if i == 0:
+                a0.set_title('posición (—deseada, --real)')
+                a1.set_title('error = deseada − real')
+                a2.set_title('par')
+        for a in axs[-1]: a.set_xlabel('t [s]')
+        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        if guardar:
+            fig.savefig(os.path.join(carpeta, f'spot_caminar_joint_{arch}{sufijo}.png'), dpi=150)
+        figs.append(fig)
+    return figs
+
+
+def graficar_histogramas(ctrl, legs, carpeta=None, guardar=True, bins=60, sufijo=''):
+    """
+    Una VENTANA por articulación con histogramas del error por pata:
+      fila 1: error de posición [°]   fila 2: error de par τ_cmd − τ_med [N·m]
+    (línea negra = media, líneas punteadas = ±RMS).
+    Más una ventana resumen con diagramas de caja del error de q por articulación.
+    """
+    carpeta = carpeta or CARPETA_SALIDA
+    figs = []
+    for j, (name, arch) in enumerate(zip(_NOMBRES_J, _ARCH_J)):
+        fig, axs = plt.subplots(2, len(legs), figsize=(16, 7), num=f'Histograma: {name}',
+                                squeeze=False)
+        fig.suptitle(f'Distribución del error — {name}', fontsize=13)
+        for i, l in enumerate(legs):
+            c, k = COLORES[l], LEG_KEY[l]
+            for r, (tipo, fac, unidad) in enumerate([('q', 180/np.pi, '°'), ('tau', 1.0, 'N·m')]):
+                e = ctrl.historial(l, tipo)[:, j] * fac
+                e = e[np.isfinite(e)]
+                ax = axs[r, i]
+                if e.size == 0: continue
+                ax.hist(e, bins=bins, color=c, alpha=0.65, edgecolor='none')
+                mu, rms = e.mean(), np.sqrt(np.mean(e**2))
+                ax.axvline(mu, color='k', lw=1.2)
+                ax.axvline(mu - rms, color='k', ls=':', lw=1); ax.axvline(mu + rms, color='k', ls=':', lw=1)
+                ax.set_title(f'{k}  media={mu:+.2f}{unidad}  rms={rms:.2f}{unidad}', fontsize=9)
+                ax.set_xlabel(f"e_{'q' if tipo=='q' else 'τ'} [{unidad}]")
+                if i == 0: ax.set_ylabel('muestras')
+                ax.grid(alpha=0.3)
+        fig.tight_layout(rect=(0, 0, 1, 0.95))
+        if guardar:
+            fig.savefig(os.path.join(carpeta, f'spot_error_hist_{arch}{sufijo}.png'), dpi=150)
+        figs.append(fig)
+
+    #  resumen: caja por articulación, agrupado por pata
+    fig, axs = plt.subplots(1, 2, figsize=(13, 5), num='Resumen error por joint')
+    for ax, (tipo, fac, unidad, tit) in zip(axs, [('q', 180/np.pi, '°', 'error de posición'),
+                                                   ('tau', 1.0, 'N·m', 'error de par τ_cmd − τ_med')]):
+        w = 0.8 / len(legs)
+        for i, l in enumerate(legs):
+            datos = []
+            for j in range(3):
+                e = ctrl.historial(l, tipo)[:, j] * fac
+                datos.append(e[np.isfinite(e)])
+            pos = np.arange(3) + (i - (len(legs) - 1) / 2) * w
+            bp = ax.boxplot(datos, positions=pos, widths=w * 0.9, patch_artist=True,
+                            showfliers=False)
+            for box in bp['boxes']: box.set(facecolor=COLORES[l], alpha=0.6)
+            for med in bp['medians']: med.set(color='k')
+            ax.plot([], [], color=COLORES[l], lw=6, alpha=0.6, label=LEG_KEY[l])
+        ax.set_xticks(range(3)); ax.set_xticklabels(_NOMBRES_J)
+        ax.axhline(0, color='k', lw=0.5); ax.set_ylabel(f'[{unidad}]')
+        ax.set_title(tit); ax.grid(alpha=0.3, axis='y'); ax.legend(fontsize=8)
+    fig.tight_layout()
+    if guardar:
+        fig.savefig(os.path.join(carpeta, f'spot_error_resumen_joints{sufijo}.png'), dpi=150)
+    figs.append(fig)
+    return figs
+
+
+def graficar_velocidad(log, legs, carpeta=None, guardar=True, prefijo='spot_velocidad'):
+    """
+    Una VENTANA por articulación. Para cada pata, dos columnas:
+      q̇ deseada (—) vs q̇ estimada (--)   |   error q̇ = deseada − estimada
+    Usa únicamente log['qd_des'] y log['qd_real'] (no necesita ctrl).
+    """
+    carpeta = carpeta or CARPETA_SALIDA
+    t = np.array(log['t']); figs = []
+    for j, (name, arch) in enumerate(zip(_NOMBRES_J, _ARCH_J)):
+        fig, axs = plt.subplots(len(legs), 2, figsize=(13, 10), sharex=True,
+                                num=f'Velocidad: {name}', squeeze=False)
+        fig.suptitle(f'Velocidad articular estimada: {name}', fontsize=13)
+        for i, l in enumerate(legs):
+            c, k = COLORES[l], LEG_KEY[l]
+            qd_d = np.array(log['qd_des'][l])[:, j]
+            qd_r = np.array(log['qd_real'][l])[:, j]
+            a0, a1 = axs[i]
+            a0.plot(t, qd_d, '-',  color=c, alpha=0.5, label='deseada')
+            a0.plot(t, qd_r, '--', color=c, alpha=0.95, label='estimada')
+            a0.set_ylabel(f'{k}\nq̇ [rad/s]')
+            n = min(len(qd_d), len(qd_r))
+            e = qd_d[:n] - qd_r[:n]
+            a1.plot(t[:n], e, color=c, lw=0.8,
+                    label=f"rms={np.sqrt(np.mean(e**2)):.3f}  max={np.max(np.abs(e)):.3f}")
+            a1.axhline(0, color='k', lw=0.5)
+            a1.set_ylabel('e_q̇ [rad/s]')
+            for a in (a0, a1):
+                a.grid(alpha=0.3)
+            a0.legend(fontsize=7, loc='upper right')
+            a1.legend(fontsize=7, loc='upper right')
+            if i == 0:
+                a0.set_title('velocidad (—deseada, --estimada)')
+                a1.set_title('error = deseada − estimada')
+        for a in axs[-1]:
+            a.set_xlabel('t [s]')
+        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        if guardar:
+            fig.savefig(os.path.join(carpeta, f'{prefijo}_{arch}.png'), dpi=150)
+        figs.append(fig)
+    return figs
+
+
+#  MAIN CAMINAR (posición + PIDs)
+def main_caminar():
+    global TIME_STEP
+    robot = Supervisor()
+    TIME_STEP = max(1, int(round(robot.getBasicTimeStep())))
+    escala_paso = max(1, int(round(32.0/TIME_STEP)))
+    spot = SpotRobot(robot); self_node = robot.getSelf()
+    dt = TIME_STEP/1000.0; legs = spot.leg_names
+    if ACELERACION_MOTOR:
+        for leg in legs:
+            for m in spot.legs[leg].motors.values():
+                try: m.setAcceleration(float(ACELERACION_MOTOR))
+                except Exception as e: print(f"AVISO acc: {e}")
+    robot.step(TIME_STEP)
+    up = detectar_vertical(robot, self_node)
+    print(f"[MODO CAMINAR] up={up}")
+    print(f"Masas: cuerpo={MASA_CUERPO:.4f} pata={MASA_PATA:.4f} robot={MASA_ROBOT:.4f} kg (peso {MASA_ROBOT*G:.1f} N)")
+    dinamica_on = DINAMICA_ACTIVA and cuad is not None
+    din = {l: DinamicaPata(l) for l in legs} if dinamica_on else {}
+    if USAR_TORQUE_FEEDBACK:
+        for l in legs: spot.legs[l].habilitar_torque_feedback()
+    tau_max = min(spot.legs[l].max_torque for l in legs)
+    dx = centrar_postura(); nominal, q_nom = postura_nominal(dx)
+    q_cmd = {l: q_nom[l].copy() for l in legs}
+    com_nom, _ = com_robot_cuerpo(q_nom); sway, margenes = calcular_sway(nominal, q_nom)
+    print(f"Postura: DX={dx*1000:+.1f} mm CoG={com_nom*1000}")
+    for l in legs:
+        print(f"  sway {LEG_KEY[l]}: dx={sway[l][0]*1000:+6.1f} dy={sway[l][1]*1000:+6.1f} margen={margenes[l]*1000:.0f} mm")
+    def q_sensores():
+        out = {}
+        for l in legs:
+            v = spot.legs[l].get_sensor_values()
+            out[l] = np.array([v.get('abduction', q_cmd[l][0]), v.get('rotation', q_cmd[l][1]),
+                               v.get('elbow', q_cmd[l][2])])
+        return out
+    q_ini = {}
+    for l in legs:
+        v = spot.legs[l].get_sensor_values()
+        q_ini[l] = np.array([v.get('abduction',0.), v.get('rotation',0.), v.get('elbow',0.)])
+    n_lev = max(1, int(T_LEVANTAR/dt)); terminado = False
+    for k in range(n_lev):
+        a = 0.5*(1.0 - math.cos(math.pi*(k+1)/n_lev))
+        for l in legs:
+            q = q_ini[l] + (q_nom[l] - q_ini[l])*a
+            va = spot.legs[l].get_sensor_values()
+            qa = np.array([va.get('abduction', q[0]), va.get('rotation', q[1]), va.get('elbow', q[2])])
+            spot.set_leg(l, *q, velocity=velocidad_ajustada(q, qa, dt, spot.legs[l].max_velocity))
+        if robot.step(TIME_STEP) == -1: terminado = True; break
+    estat = dict(q={l: [] for l in legs}, tau={l: [] for l in legs})
+    n_asent = int(T_ASENTAR/dt)
+    for i_as in range(n_asent):
+        if terminado or robot.step(TIME_STEP) == -1: terminado = True; break
+        if i_as >= n_asent//2:
+            qs_ = q_sensores()
+            for l in legs:
+                estat['q'][l].append(qs_[l])
+                estat['tau'][l].append(spot.legs[l].get_torque_feedback())
+    if terminado: return
+    pos, R, com = leer_estado(self_node); marco = MarcoReferencia(com, R[:,0], up)
+    com_med = R.T @ (com - pos); com_mod, _ = com_robot_cuerpo(q_sensores())
+    print(f"CoG en reposo medido={com_med*1000} modelo={com_mod*1000}")
+    pies0 = [pie_a_mundo(self_node, cinematica_directa(*q_nom[l], left='left' in l), l) for l in legs]
+    h_suelo = min(float(p@up) for p in pies0)
+    def a_suelo(p, extra=0.0): return p - (float(p@up) - h_suelo - extra)*up
+    v_avance = LARGO_PASO/(DUTY*T_CICLO)
+    L_ref = 1.3*v_avance*T_CAMINATA + 0.6
+    n_traza = int(T_CAMINATA/dt/(TRAZA_CADA*escala_paso)) + 5
+    trazas = {}
+    for l in legs:
+        trazas[l] = TrazaWebots(robot, f"WALK_{LEG_KEY[l]}", COLORES_RGB[l],
+                                pie_a_mundo(self_node, cinematica_directa(*q_nom[l], left='left' in l), l), n_traza)
+    p_ref0 = a_suelo(com, 0.004)
+    traza_com = TrazaWebots(robot, "WALK_COM", (1,1,0), p_ref0, n_traza)
+    traza_ref = TrazaWebots(robot, "WALK_REF", (1,1,1), p_ref0, 1)
+    traza_ref.agregar(p_ref0 + marco.d*L_ref)
+    fig3d, ax3d, lineas3d = crear_figura_caminar(legs, L_ref)
+    pid_lat, pid_rumbo = PID(**PID_LAT), PID(**PID_RUMBO)
+    pid_roll, pid_pitch = PID(**PID_ROLL), PID(**PID_PITCH)
+    marcha = Marcha(nominal, sway)
+    OMEGA_POR_U = 2.0*LARGO_PASO/(DUTY*T_CICLO*(nominal['front left'][1]-nominal['front right'][1]))
+    n_filtro = max(1, int(round(FILTRO_LATERAL_CICLOS*T_CICLO/dt))) if FILTRO_LATERAL_CICLOS > 0 else 1
+    buf_lat = deque(maxlen=n_filtro)
+    n_fil_act = max(1, int(round(FILTRO_ACTITUD_CICLOS*T_CICLO/dt))) if FILTRO_ACTITUD_CICLOS > 0 else 1
+    buf_roll, buf_pitch = deque(maxlen=n_fil_act), deque(maxlen=n_fil_act)
+    psi_f = 0.0; u_ctrl = 0.0
+    log = dict(z_perfil={}, q_real={l: [] for l in legs},
+               qd_real={l: [] for l in legs}, qd_des={l: [] for l in legs},
+               t=[], com_ref=[], psi=[], psi_ref=[], u=[], e_ctrl=[], roll=[], pitch=[], margen=[],
+               nominal={l: nominal[l].copy() for l in legs},
+               carga={l: [] for l in legs}, eventos_balanceo=[],
+               pie_ref={l: [] for l in legs}, obj_cuerpo={l: [] for l in legs},
+               tau_model={l: [] for l in legs}, tau_meas={l: [] for l in legs}, ik_fallos=0)
+    # estado del estimador de velocidad (diferencia finita + filtro exp.)
+    qd_prev    = {l: None        for l in legs}
+    qd_filt    = {l: np.zeros(3) for l in legs}
+    q_cmd_prev = {l: None        for l in legs}
+    print(f"Caminando {T_CAMINATA:.0f}s paso={LARGO_PASO} ciclo={T_CICLO} duty={DUTY} v~{v_avance:.3f} tau_max={tau_max:.1f}")
+    n_pasos = int(T_CAMINATA/dt); peso = MASA_ROBOT*G
+    info = {l: dict(swing=False) for l in legs}; swing_prev = {l: False for l in legs}
+    for k in range(n_pasos):
+        t = k*dt
+        pos, R, com = leer_estado(self_node)
+        roll, pitch, psi = actitud_y_rumbo(R, up, marco)
+        com_r = marco.a_ref(com); e_lat = com_r[1]; q_real = q_sensores()
+        #  velocidad articular estimada (q̇_real)
+        for l in legs:
+            if qd_prev[l] is None:
+                qd_prev[l] = q_real[l].copy()
+                qd_est = np.zeros(3)
+            else:
+                qd_raw = (q_real[l] - qd_prev[l]) / dt
+                qd_filt[l] = (1 - ALPHA_QD_FILTRO) * qd_filt[l] + ALPHA_QD_FILTRO * qd_raw
+                qd_prev[l] = q_real[l].copy()
+                qd_est = qd_filt[l].copy()
+            log['qd_real'][l].append(qd_est.copy())
+        if CONTROL_ACTIVO:
+            buf_lat.append(e_lat)
+            if len(buf_lat) == buf_lat.maxlen:
+                e_ctrl = float(np.mean(buf_lat)); psi_ref = -pid_lat.update(e_ctrl, dt)
+            else: e_ctrl = 0.; psi_ref = 0.
+            psi_f += (dt/(TAU_FILTRO_RUMBO+dt))*(psi-psi_f) if TAU_FILTRO_RUMBO > 0 else (psi - psi_f)
+            u_cmd = pid_rumbo.update(psi_ref - psi_f, dt)
+            u_ctrl += float(np.clip(u_cmd - u_ctrl, -U_MAX_VEL*dt, U_MAX_VEL*dt))
+            buf_roll.append(roll); buf_pitch.append(pitch)
+            if ACTITUD_ACTIVA and len(buf_roll) == buf_roll.maxlen:
+                c_roll = pid_roll.update(float(np.mean(buf_roll)), dt)
+                c_pitch = pid_pitch.update(float(np.mean(buf_pitch)), dt)
+            else: c_roll = c_pitch = 0.
+        else:
+            e_ctrl = 0.; psi_ref = 0.; u_ctrl = 0.; c_roll = c_pitch = 0.
+        rampa = min(1.0, t/(CICLOS_RAMPA*T_CICLO)); rampa = 0.5*(1.0 - math.cos(math.pi*rampa))
+        S_eff = LARGO_PASO*rampa
+        obj, info = marcha.paso(t, dt, S_eff, u_ctrl*OMEGA_POR_U, rampa, c_roll, c_pitch)
+        for l in legs:
+            if info[l]['swing'] and not swing_prev[l]: log['eventos_balanceo'].append((t, l))
+            swing_prev[l] = info[l]['swing']
+        com_m, _ = com_robot_cuerpo(q_real)
+        pies_b = {l: a_marco_cuerpo(cinematica_directa(*q_real[l], left='left' in l), l) for l in legs}
+        apoyo = [l for l in legs if info[l]['z'] <= ALTURA_MIN_AIRE]
+        margen = margen_estabilidad(com_m[:2], [pies_b[l][:2] for l in apoyo])
+        F = reparto_cargas([pies_b[l][:2] for l in apoyo], com_m[:2], peso)
+        carga = {l: 0. for l in legs}
+        for l, f in zip(apoyo, F): carga[l] = float(f)
+        for l in legs:
+            left = 'left' in l
+            try: q = cinematica_inversa(cuerpo_a_local(obj[l], l), q_cmd[l], left)
+            except ValueError: log['ik_fallos'] += 1; q = q_cmd[l]
+            q_cmd[l] = q
+            #  velocidad articular deseada (q̇_des, derivada de la consigna q_cmd)
+            if q_cmd_prev[l] is None:
+                q_cmd_prev[l] = q_cmd[l].copy()
+                qd_d = np.zeros(3)
+            else:
+                qd_d = (q_cmd[l] - q_cmd_prev[l]) / dt
+                q_cmd_prev[l] = q_cmd[l].copy()
+            log['qd_des'][l].append(qd_d.copy())
+            spot.set_leg(l, *q, velocity=velocidad_ajustada(q, q_real[l], dt, spot.legs[l].max_velocity))
+            tau = din[l].torque(q, dt, carga[l]) if dinamica_on else np.full(3, np.nan)
+            log['tau_model'][l].append(tau); log['tau_meas'][l].append(spot.legs[l].get_torque_feedback())
+            log['obj_cuerpo'][l].append(obj[l].copy()); log['carga'][l].append(carga[l])
+            log['q_real'][l].append(q_real[l].copy()); log['z_perfil'].setdefault(l, []).append(info[l]['z'])
+        log['t'].append(t); log['com_ref'].append(com_r)
+        log['psi'].append(psi); log['psi_ref'].append(psi_ref); log['u'].append(u_ctrl); log['e_ctrl'].append(e_ctrl)
+        log['roll'].append(roll); log['pitch'].append(pitch); log['margen'].append(margen)
+        pies_mundo = {}
+        for l in legs:
+            pies_mundo[l] = pie_a_mundo(self_node, cinematica_directa(*q_real[l], left='left' in l), l)
+            log['pie_ref'][l].append(marco.a_ref(pies_mundo[l]))
+        if k % (TRAZA_CADA*escala_paso) == 0:
+            for l in legs: trazas[l].agregar(pies_mundo[l])
+            traza_com.agregar(a_suelo(com, 0.008))
+        if GRAFICO_EN_VIVO and k % (LIVE_CADA*escala_paso) == 0:
+            actualizar_figura_caminar(ax3d, lineas3d, log['com_ref'],
+                                      {l: log['pie_ref'][l] for l in legs}, L_ref)
+            fig3d.canvas.draw_idle(); plt.pause(PAUSA_GRAFICO)
+        if k % int(5.0/dt) == 0:
+            print(f"  t={t:5.1f}s avance={com_r[0]:.2f} e_lat={e_lat*1000:+6.1f}mm "
+                  f"rumbo={math.degrees(psi):+5.1f} u={u_ctrl:+.2f} margen={margen*1000:+5.0f}mm "
+                  f"roll={math.degrees(roll):+4.1f} pitch={math.degrees(pitch):+4.1f}")
+        if robot.step(TIME_STEP) == -1: break
+    if len(log['t']) < 2: return
+    com_ref = np.array(log['com_ref']); e = com_ref[:,1]
+    print("\n===== RESULTADOS =====")
+    print(f"Avance total: {com_ref[-1,0]-com_ref[0,0]:.3f} m | IK fallidas: {log['ik_fallos']}")
+    print(f"Lateral CoG: RMS={math.sqrt(float(np.mean(e**2)))*1000:.1f} mm max={np.max(np.abs(e))*1000:.1f} mm")
+    e_c = np.array(log['e_ctrl'])
+    print(f"Camino medio: max={np.max(np.abs(e_c))*1000:.1f} mm")
+    marg = np.array(log['margen'])
+    print(f"Margen min: {np.min(marg)*1000:.0f} mm")
+    orden = [LEG_KEY[l] for _, l in log['eventos_balanceo'][:8]]
+    print("Secuencia: " + " -> ".join(orden))
+    if dinamica_on:
+        for l in legs:
+            pico = np.max(np.abs(np.array(log['tau_model'][l])), axis=0)
+            flag = " EXCEDE" if np.any(pico > tau_max) else ""
+            print(f"  {LEG_KEY[l]}: abd={pico[0]:6.2f} rot={pico[1]:6.2f} codo={pico[2]:6.2f} N*m{flag}")
+    np.savez(os.path.join(CARPETA_SALIDA, 'spot_caminar_log.npz'),
+             t=np.array(log['t']), com_ref=com_ref, psi=np.array(log['psi']),
+             psi_ref=np.array(log['psi_ref']), u=np.array(log['u']),
+             roll=np.array(log['roll']), pitch=np.array(log['pitch']), margen=marg)
+    diag = None
+    if ANALISIS_DINAMICA and dinamica_on:
+        try: diag = analisis_dinamico(log, estat, legs, dt, tau_max, peso)
+        except Exception as e: print(f"AVISO analisis: {e}")
+    extra = {}
+    for l in legs:
+        k_ = LEG_KEY[l]
+        extra[f'q_real_{k_}'] = np.array(log['q_real'][l])
+        extra[f'qd_real_{k_}'] = np.array(log['qd_real'][l])
+        extra[f'qd_des_{k_}']  = np.array(log['qd_des'][l])
+        extra[f'tau_meas_{k_}'] = np.array(log['tau_meas'][l])
+        extra[f'tau_modelo_{k_}'] = np.array(log['tau_model'][l])
+        extra[f'carga_{k_}'] = np.array(log['carga'][l])
+        extra[f'z_perfil_{k_}'] = np.array(log['z_perfil'][l])
+        extra[f'estatica_q_{k_}'] = np.array(estat['q'][l])
+        extra[f'estatica_tau_{k_}'] = np.array(estat['tau'][l])
+        if diag is not None: extra[f'F_est_{k_}'] = diag['F_est'][l]
+    np.savez(os.path.join(CARPETA_SALIDA, 'spot_caminar_diagnostico.npz'), dt=dt, peso=peso,
+             t=np.array(log['t']), **extra)
+    figs = graficar_resultados(log, legs, L_ref, fig3d, ax3d, lineas3d, tau_max)
+    graficar_velocidad(log, legs, prefijo='spot_caminar_velocidad')
+    plt.ioff()
+    if MOSTRAR_AL_FINAL: plt.show()
+
+
+#  MAIN CAMINAR LENTO
+def main_caminar_lento():
+    global T_CICLO, T_CAMINATA, T_LEVANTAR, T_ASENTAR, CONTROL_ACTIVO
+    T_CICLO *= FACTOR_TIEMPO_LENTO; T_CAMINATA *= FACTOR_TIEMPO_LENTO
+    T_LEVANTAR *= FACTOR_TIEMPO_LENTO; T_ASENTAR *= FACTOR_TIEMPO_LENTO
+    CONTROL_ACTIVO = False
+    print(f"\n[CAMINAR LENTO] PID off. ciclo={T_CICLO:.1f}s caminata={T_CAMINATA:.1f}s")
+    main_caminar()
+
+
+#  MAIN CAMINAR DINÁMICO (por par puro)
+#  IR A UN PUNTO (planificación de ruta por dead-reckoning)
+def _wrap(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+class RutaIrAPunto:
+    """
+    Genera, offline, la consigna (S, ω, rampa) por muestra que lleva al robot a (x, y)
+    expresado en el marco del robot al arrancar (x adelante, y izquierda +).
+
+    Modelo cinemático del paso diferencial de Marcha:
+        v = S / T_apoyo          (avance del cuerpo)       ω = yaw rate (+ = antihorario)
+    Control virtual (dentro del planificador):  ω = K·(rumbo al destino − ψ),
+    S se reduce si hay error de rumbo y se frena con perfil √ al acercarse.
+    Se impone S ≥ 1.15·|ω|·y_pata·T_apoyo para que la pata interior nunca invierta su zancada
+    (Marcha recorta S_i a ≥ 0), por eso los giros son arcos de radio ≈ 0.19 m, no giros en sitio.
+    Al llegar, S→0 y se da un ciclo extra "en sitio" para recentrar las patas y terminar con
+    las 4 apoyadas.
+    """
+    K_RUMBO = 0.4  # correcciones de orientación más graduales
+
+    def __init__(self, objetivo, nominal, dt, tol=0.05, t_max=600.0, eta_v=1.0, eta_w=1.0):
+        self.eta_v, self.eta_w = float(eta_v), float(eta_w)   # real/comandado (avance, giro)
+        self.obj = np.asarray(objetivo, float)
+        self.dt, self.tol, self.t_max = float(dt), float(tol), float(t_max)
+        self.y_half = max(abs(p[1]) for p in nominal.values())
+        self.x_max  = max(abs(p[0]) for p in nominal.values())
+        self.T_ap   = DUTY * T_CICLO
+        self.sw     = 1.0 - DUTY
+        x_lim = max(0.11, 0.9 * (LARGO_PASO * 1.5) / 2.0)
+        w_lat = 2.0 * Y_LIM_GIRO / (self.x_max * self.T_ap)                       # límite y de pie
+        w_x   = (1.9 * x_lim - LARGO_PASO) / (self.y_half * self.T_ap)            # límite x (zancada exterior)
+        self.omega_max = 0.9 * min(w_lat, w_x)
+
+    def _todas_apoyadas(self, t):
+        return all(((t / T_CICLO - FASE_PATA[l]) % 1.0) >= self.sw for l in FASE_PATA)
+
+    def generar(self, i0=0, estado=(0.0, 0.0, 0.0), S0=0.0, w0=0.0, verbose=True, t_llegada0=None):
+        """Ruta desde la muestra i0 con pose estimada `estado`=(x,y,ψ) y consigna inicial (S0, ω0)."""
+        dt, T_ap = self.dt, self.T_ap
+        tau_f  = 0.40 * T_CICLO  # filtro más lento para suavizar cambios de consigna
+        a_f    = dt / (tau_f + dt)
+        dS_max = LARGO_PASO / (CICLOS_RAMPA * T_CICLO)       # [m/s] rampa de S (igual a la de arranque)
+        dw_max = self.omega_max / (0.8 * T_CICLO)            # [rad/s²], limita aceleración angular
+        a_frenado = 0.5 * dS_max / T_ap                      # [m/s²] (con margen)
+        S_min_frac = 0.15 * LARGO_PASO
+
+        S, w = float(S0), float(w0); x, y, psi = (float(v) for v in estado)
+        llegado, t_llegada = False, t_llegada0      # la llegada persiste entre replanes (con histéresis)
+        filas = []
+        i = int(i0)
+        while True:
+            t = i * dt
+            dx, dy = self.obj[0] - x, self.obj[1] - y
+            dist = math.hypot(dx, dy)
+            err = _wrap(math.atan2(dy, dx) - psi)
+            tol_i = self.tol * (1.6 if (i == i0 and t_llegada0 is not None) else 1.0)
+            if not llegado and dist < tol_i:
+                llegado = True
+            if i == i0 and not llegado:
+                t_llegada = None                    # la pose estimada dice que aún no llegó
+            if llegado:
+                S_t, w_t = 0.0, 0.0
+            else:
+                w_t = float(np.clip(self.K_RUMBO * err, -self.omega_max, self.omega_max))
+                S_geo = LARGO_PASO * max(0.0, math.cos(err)) ** 2
+                S_fre = max(T_ap * math.sqrt(2.0 * a_frenado * dist / self.eta_v), S_min_frac)
+                S_t = min(S_geo, S_fre)
+                S_t = max(S_t, 1.15 * abs(w) * self.y_half * T_ap)     # evita invertir zancada interior
+                S_t = min(S_t, LARGO_PASO)
+            S += float(np.clip(a_f * (S_t - S), -dS_max * dt, dS_max * dt))
+            w += float(np.clip(a_f * (w_t - w), -dw_max * dt, dw_max * dt))
+            rampa = 0.5 * (1.0 - math.cos(math.pi * min(1.0, t / (CICLOS_RAMPA * T_CICLO))))
+            filas.append((t, S, w, rampa, x, y, psi, dist))
+            # integra el modelo
+            v = self.eta_v * S / T_ap
+            x += v * math.cos(psi) * dt; y += v * math.sin(psi) * dt; psi += self.eta_w * w * dt
+            i += 1
+            if llegado:
+                if t_llegada is None and S < 0.003:
+                    t_llegada = t
+                if t_llegada is not None and t >= t_llegada + T_CICLO and self._todas_apoyadas(t):
+                    break
+            if t > self.t_max:
+                print(f"[RUTA] AVISO: no llegó al destino en {self.t_max:.0f} s (¿destino muy cerca/atrás?)")
+                break
+        arr = np.array(filas)
+        r = dict(t=arr[:, 0], S=arr[:, 1], omega=arr[:, 2], rampa=arr[:, 3],
+                 x=arr[:, 4], y=arr[:, 5], psi=arr[:, 6], dist=arr[:, 7],
+                 duracion=float(arr[-1, 0]), objetivo=self.obj.copy(), tol=self.tol,
+                 omega_max=self.omega_max, t_llegada=t_llegada,
+                 eta_v=self.eta_v, eta_w=self.eta_w)
+        d0 = float(np.hypot(*self.obj))
+        if verbose: print(f"[RUTA] destino=({self.obj[0]:+.2f}, {self.obj[1]:+.2f}) m  dist={d0:.2f} m  "
+              f"duración={r['duracion']:.1f} s  ω_max={math.degrees(self.omega_max):.1f}°/s  "
+              f"fin plan: x={r['x'][-1]:+.3f} y={r['y'][-1]:+.3f} ψ={math.degrees(r['psi'][-1]):+.1f}°")
+        return r
+
+
+def objetivo_a_marco(obj_xy, sistema, marco, com0, up):
+    """Devuelve el destino en el marco de arranque (x adelante, y izquierda)."""
+    obj_xy = np.asarray(obj_xy, float)
+    if sistema != 'mundo':
+        return obj_xy
+    e1 = np.array([1., 0., 0.])
+    e2 = np.array([0., 1., 0.]) if abs(up[2]) > 0.5 else np.array([0., 0., 1.])
+    dw = (obj_xy[0] - float(com0 @ e1)) * e1 + (obj_xy[1] - float(com0 @ e2)) * e2
+    return np.array([float(dw @ marco.d), float(dw @ marco.lat)])
+
+
+def graficar_ruta_xy(log, ruta, legs, carpeta=None, guardar=True, sufijo=''):
+    """Vista superior (ruta planeada vs real) + series de rumbo/distancia/error."""
+    carpeta = carpeta or CARPETA_SALIDA
+    t = np.array(log['t']); com = np.array(log['com_ref']); psi = np.array(log['psi'])
+    tp = ruta.get('t_plan', ruta['t'])
+    n = min(len(t), len(tp))
+    obj = ruta['objetivo']
+    # - ventana 1: vista superior -
+    fig, ax = plt.subplots(figsize=(8, 7), num='Ir a punto: ruta XY')
+    for l in legs:
+        pr = np.array(log['pie_ref'][l]); ax.plot(pr[:, 0], pr[:, 1], color=COLORES[l], lw=0.6, alpha=0.5)
+    ax.plot(ruta['x'], ruta['y'], color='0.45', ls='--', lw=1.5, label='plan inicial (lazo abierto)')
+    if 'replans' in ruta and len(ruta['replans']):
+        ax.plot(ruta['replans'][:, 1], ruta['replans'][:, 2], 'm.', ms=6, label='pose estimada (replan)')
+    ax.plot(com[:, 0], com[:, 1], 'b-', lw=2, label='CoG real')
+    ax.plot(0, 0, 'go', ms=8, label='inicio')
+    ax.plot(obj[0], obj[1], 'rx', ms=12, mew=2, label='destino')
+    ax.add_patch(plt.Circle(obj, ruta['tol'], fill=False, color='r', ls=':'))
+    paso = max(1, int(5.0 / (t[1] - t[0])))
+    for k in range(0, len(t), paso):
+        ax.annotate('', xy=(com[k, 0] + 0.06*math.cos(psi[k]), com[k, 1] + 0.06*math.sin(psi[k])),
+                    xytext=(com[k, 0], com[k, 1]), arrowprops=dict(arrowstyle='->', color='b', lw=1))
+    e_fin = float(np.hypot(*(com[-1, :2] - obj)))
+    ax.set_title(f'Ir a punto: error final al destino = {e_fin*100:.1f} cm')
+    ax.set_xlabel('x (adelante) [m]'); ax.set_ylabel('y (izquierda) [m]')
+    ax.axis('equal'); ax.grid(alpha=0.3); ax.legend(fontsize=8)
+    fig.tight_layout()
+    if guardar: fig.savefig(os.path.join(carpeta, f'spot_ir_a_punto_ruta{sufijo}.png'), dpi=150)
+    # - ventana 2: series -
+    fig2, axs = plt.subplots(4, 1, figsize=(11, 10), sharex=True, num='Ir a punto: series')
+    axs[0].plot(t, np.degrees(psi), label='ψ real'); axs[0].plot(tp, np.degrees(ruta['psi']), '--', label='ψ plan inicial')
+    axs[0].set_ylabel('rumbo [°]'); axs[0].legend(fontsize=8)
+    d_real = np.hypot(com[:, 0] - obj[0], com[:, 1] - obj[1])
+    axs[1].plot(t, d_real, label='real'); axs[1].plot(tp, ruta['dist'], '--', label='plan inicial')
+    axs[1].axhline(ruta['tol'], color='r', ls=':'); axs[1].set_ylabel('dist. al destino [m]'); axs[1].legend(fontsize=8)
+    e_ruta = np.hypot(com[:n, 0] - ruta['x'][:n], com[:n, 1] - ruta['y'][:n])
+    axs[2].plot(t[:n], e_ruta * 1000, 'm'); axs[2].set_ylabel('|real − plan inicial| [mm]')
+    axs[3].plot(ruta['t'], ruta['S'] / (DUTY * T_CICLO), label='v [m/s]')
+    axs[3].plot(ruta['t'], np.degrees(ruta['omega']) / 10.0, label='ω [°/s]/10')
+    axs[3].set_ylabel('consigna'); axs[3].set_xlabel('t [s]'); axs[3].legend(fontsize=8)
+    for a in axs: a.grid(alpha=0.3)
+    fig2.tight_layout()
+    if guardar: fig2.savefig(os.path.join(carpeta, f'spot_ir_a_punto_series{sufijo}.png'), dpi=150)
+    return [fig, fig2]
+
+
+def integrar_comandos(S, w, dt, T_ap, n):
+    """Dead-reckoning de los comandos (S, ω) ya ejecutados: pose 'comandada' en índices 0..n."""
+    x = np.zeros(n + 1); y = np.zeros(n + 1); p = np.zeros(n + 1)
+    for i in range(n):
+        v = S[i] / T_ap
+        x[i+1] = x[i] + v * math.cos(p[i]) * dt
+        y[i+1] = y[i] + v * math.sin(p[i]) * dt
+        p[i+1] = p[i] + w[i] * dt
+    return x, y, p
+
+
+def replanificar_ruta(ruta, plan, nominal, log, k, dt, peso, obj_rel):
+    """
+    Estima la pose real y regenera la ruta restante desde ahí.
+      pose_est(i0) = pose_comandada(i0) + media_ventana(real − comandada)
+    La media sobre un ciclo completo cancela el balanceo (sway) de la marcha. Devuelve info del replan.
+    """
+    T_ap = DUTY * T_CICLO
+    nW = max(1, int(round(T_CICLO / dt)))
+    i0 = k + 2
+    S, w = ruta['S'], ruta['omega']
+    xc, yc, pc = integrar_comandos(S, w, dt, T_ap, i0)
+    j1 = len(log['t']) - 1; j0 = j1 - nW
+    com = np.array(log['com_ref'])[j0:j1 + 1]
+    psi_r = np.array(log['psi'])[j0:j1 + 1]
+    ex = float(np.mean(com[:, 0] - xc[j0:j1 + 1]))
+    ey = float(np.mean(com[:, 1] - yc[j0:j1 + 1]))
+    epsi = float(np.mean([_wrap(a - b) for a, b in zip(psi_r, pc[j0:j1 + 1])]))
+    est = (xc[i0] + ex, yc[i0] + ey, _wrap(pc[i0] + epsi))
+    # eficiencia real/comandada (pendientes por mínimos cuadrados sobre un ciclo completo: el balanceo se cancela)
+    tt = np.arange(j0, j1 + 1) * dt
+    pend = lambda yy: float(np.polyfit(tt, yy, 1)[0])
+    v_real = math.hypot(pend(com[:, 0]), pend(com[:, 1]))
+    w_real = pend(np.unwrap(psi_r))
+    v_cmd = float(np.mean(S[j0:j1 + 1])) / T_ap
+    w_cmd = float(np.mean(w[j0:j1 + 1]))
+    eta_v, eta_w = ruta.get('eta_v', 1.0), ruta.get('eta_w', 1.0)
+    if v_cmd > 0.004:
+        eta_v = float(np.clip(0.7 * eta_v + 0.3 * v_real / v_cmd, 0.3, 1.3))
+    if abs(w_cmd) > 0.01:
+        eta_w = float(np.clip(0.7 * eta_w + 0.3 * w_real / w_cmd, 0.3, 1.3))
+    nueva = RutaIrAPunto(obj_rel, nominal, dt, tol=OBJETIVO_TOL, eta_v=eta_v, eta_w=eta_w).generar(
+        i0=i0, estado=est, S0=float(S[i0]), w0=float(w[i0]), verbose=False,
+        t_llegada0=ruta.get('t_llegada'))
+    claves = ('t', 'S', 'omega', 'rampa', 'x', 'y', 'psi', 'dist')
+    ruta_n = {kk: np.concatenate([ruta[kk][:i0], nueva[kk]]) for kk in claves}
+    for kk in ('duracion', 'objetivo', 'tol', 'omega_max', 't_llegada', 'eta_v', 'eta_w'):
+        ruta_n[kk] = nueva[kk]
+    N_new = len(ruta_n['S'])
+    i_ff = N_new if (N_new - i0) <= int(2.0 * T_CICLO / dt) else i0 + int(1.25 * T_CICLO / dt)
+    plan.replanificar(i0, ruta_n, peso, i_ff)
+    info = dict(t=k * dt, est=est, cmd=(xc[i0], yc[i0], pc[i0]), err=(ex, ey, epsi), eta=(eta_v, eta_w),
+                duracion=ruta_n['duracion'], final=(i_ff >= N_new))
+    return ruta_n, info
+
+
+#  CAMINAR DINÁMICO (perfil lenta/normal/rápida  o  ir a un punto)
+def main_caminar_dinamico(perfil='normal', objetivo=None):
+    global TIME_STEP
+    aplicar_perfil(perfil)
+    sufijo = '_ir_a_punto' if objetivo is not None else PREFIJO_PERFIL[perfil]
+    prefijo = 'spot_caminar_dinamico' + sufijo
+    robot = Supervisor()
+    TIME_STEP = max(1, int(round(robot.getBasicTimeStep())))
+    dt = TIME_STEP / 1000.0
+    spot = SpotRobot(robot); self_node = robot.getSelf()
+    legs = spot.leg_names
+    robot.step(TIME_STEP)
+    up = detectar_vertical(robot, self_node)
+    etiqueta = f"IR A PUNTO ({perfil})" if objetivo is not None else f"CAMINAR DINÁMICO ({perfil})"
+    print(f"[MODO {etiqueta}] up={up}  dt={dt*1000:.1f} ms")
+
+    if cuad is None:
+        print("AVISO: cuadrupedo.py no disponible, τ_ff = 0 (solo PD).")
+
+    dx = centrar_postura()
+    nominal, q_nom = postura_nominal(dx)
+    com_nom, _ = com_robot_cuerpo(q_nom)
+    sway, margenes = calcular_sway(nominal, q_nom)
+    peso = MASA_ROBOT * G
+    print(f"  DX={dx*1000:+.1f} mm  CoG modelo={com_nom*1000}")
+    for l in legs:
+        print(f"  sway {LEG_KEY[l]}: dx={sway[l][0]*1000:+6.1f} dy={sway[l][1]*1000:+6.1f} "
+              f"margen={margenes[l]*1000:.0f} mm")
+
+    #  LEVANTARSE POR POSICIÓN
+    q_ini = {}
+    for l in legs:
+        v = spot.legs[l].get_sensor_values()
+        q_ini[l] = np.array([v.get('abduction', 0.0), v.get('rotation', 0.0), v.get('elbow', 0.0)])
+    n_lev = max(1, int(T_LEVANTAR / dt))
+    for k in range(n_lev):
+        a = 0.5 * (1.0 - math.cos(math.pi * (k + 1) / n_lev))
+        for l in legs:
+            q = q_ini[l] + (q_nom[l] - q_ini[l]) * a
+            va = spot.legs[l].get_sensor_values()
+            qa = np.array([va.get('abduction', q[0]), va.get('rotation', q[1]), va.get('elbow', q[2])])
+            spot.set_leg(l, *q, velocity=velocidad_ajustada(q, qa, dt, spot.legs[l].max_velocity))
+        if robot.step(TIME_STEP) == -1:
+            return
+    for _ in range(int(T_ASENTAR / dt)):
+        if robot.step(TIME_STEP) == -1:
+            return
+
+    #  MARCO DE REFERENCIA (pose de arranque)
+    pos, R, com = leer_estado(self_node)
+    marco = MarcoReferencia(com, R[:, 0], up)
+
+    #  FASE 1: PLANIFICACIÓN (con el robot ya de pie; el tiempo de simulación no avanza)
+    ruta, obj_rel = None, None
+    if objetivo is not None:
+        obj_rel = objetivo_a_marco(objetivo, OBJETIVO_MARCO, marco, com, up)
+        ruta = RutaIrAPunto(obj_rel, nominal, dt, tol=OBJETIVO_TOL).generar()
+        duracion = ruta['duracion']
+    else:
+        duracion = T_CAMINATA
+    plan = PlanificadorCaminata(nominal, q_nom, sway, duracion=duracion, dt_plan=dt, consigna=ruta)
+    i_ff0 = None
+    if ruta is not None and REPLAN_ACTIVO:
+        i_ff0 = int(2.25 * T_CICLO / dt)      # τ_ff solo ~2 ciclos; el resto se calcula al replanificar
+    plan.planificar(peso=peso, verbose=True, i_ff=i_ff0)
+
+    #  CAMBIO A MODO PAR PURO
+    print("\n[CAMBIO A CONTROL POR PAR]  setPosition(inf) + setVelocity(max) + setTorque(τ)")
+    for l in legs:
+        spot.legs[l].enable_torque_mode()
+    if USAR_TORQUE_FEEDBACK:
+        for l in legs:
+            spot.legs[l].habilitar_torque_feedback()
+    tau_max_motor = min(spot.legs[l].max_torque for l in legs)
+    ctrl = ControladorTorque(spot, kp=KP_TORQUE_DIN, kd=KD_TORQUE_DIN, tau_max=TAU_CMD_MAX_DIN)
+
+    #  FASE 2: EJECUCIÓN POR PAR
+    pies0 = [pie_a_mundo(self_node, cinematica_directa(*q_nom[l], left='left' in l), l) for l in legs]
+    h_suelo = min(float(p @ up) for p in pies0)
+    def a_suelo(p, extra=0.0): return p - (float(p @ up) - h_suelo - extra) * up
+
+    v_avance = LARGO_PASO / (DUTY * T_CICLO)
+    if obj_rel is None:
+        L_ref = 1.3 * v_avance * duracion + 0.6
+        lim = None
+    else:
+        L_ref = float(np.hypot(*obj_rel)) + 0.6
+        lim = ((min(0.0, obj_rel[0]) - 0.4, max(0.0, obj_rel[0]) + 0.4),
+               (min(0.0, obj_rel[1]) - 0.4, max(0.0, obj_rel[1]) + 0.4))
+    escala_paso = max(1, int(round(32.0 / TIME_STEP)))
+    n_traza = int(1.8 * duracion / dt / (TRAZA_CADA * escala_paso)) + 50   # holgura por replanificación
+
+    trazas = {}
+    for l in legs:
+        trazas[l] = TrazaWebots(robot, f"WDYN_{LEG_KEY[l]}", COLORES_RGB[l],
+                                pie_a_mundo(self_node, cinematica_directa(*q_nom[l], left='left' in l), l),
+                                n_traza)
+    p_ref0 = a_suelo(com, 0.004)
+    traza_com = TrazaWebots(robot, "WDYN_COM", (1, 1, 0), p_ref0, n_traza)
+    traza_ref = TrazaWebots(robot, "WDYN_REF", (1, 1, 1), p_ref0, 1)
+    if obj_rel is None:
+        traza_ref.agregar(p_ref0 + marco.d * L_ref)
+    else:
+        traza_ref.agregar(p_ref0 + marco.d * obj_rel[0] + marco.lat * obj_rel[1])
+
+    fig3d, ax3d, lineas3d = crear_figura_caminar(legs, L_ref, objetivo=obj_rel)
+
+    log = dict(t=[], com_ref=[], psi=[], roll=[], pitch=[], margen=[],
+               q_des={l: [] for l in legs}, q_real={l: [] for l in legs},
+               qd_des={l: [] for l in legs}, qd_real={l: [] for l in legs},
+               tau_ff={l: [] for l in legs}, tau_cmd={l: [] for l in legs},
+               tau_med={l: [] for l in legs}, pie_ref={l: [] for l in legs})
+
+    print(f"[EJECUCIÓN POR PAR] {duracion:.1f} s | paso={LARGO_PASO} m "
+          f"ciclo={T_CICLO}s v~{v_avance:.3f} m/s")
+    print(f"  Kp={ctrl.kp:.0f}  Kd={ctrl.kd:.0f}  τ_cmd_max={ctrl.tau_max:.0f} N·m | "
+          f"motor={tau_max_motor:.1f} N·m")
+    print(f"  τ_ff pico del plan = {max(np.max(np.abs(plan.tau_ff[l])) for l in legs):.1f} N·m")
+    print(f"  Warmup: {N_WARMUP_TORQUE} pasos solo con τ_ff antes de conectar el PD")
+
+    ruta0 = None if ruta is None else {kk: (v.copy() if hasattr(v, 'copy') else v) for kk, v in ruta.items()}
+    replans = []
+    nW = max(1, int(round(T_CICLO / dt)))
+    n_rep = max(1, int(round(REPLAN_CADA_CICLOS * T_CICLO / dt)))
+    k_rep_ult = 0
+    k = -1
+    while True:
+        k += 1
+        if k >= plan.N - 1:
+            break
+        t = k * dt
+        solo_ff = (k < N_WARMUP_TORQUE)
+
+        #  REPLANIFICACIÓN EN LAZO CERRADO (solo ir a punto)
+        llegada_ok = (ruta is not None and ruta.get('t_llegada') is not None
+                      and t > ruta['t_llegada'] + 0.5 * T_CICLO)
+        if (ruta is not None and REPLAN_ACTIVO and not llegada_ok
+                and len(log['t']) > nW and k - k_rep_ult >= n_rep and k + 3 < len(ruta['S'])):
+            k_rep_ult = k
+            ruta, inf = replanificar_ruta(ruta, plan, nominal, log, k, dt, peso, obj_rel)
+            replans.append(inf)
+            print(f"  [REPLAN t={inf['t']:5.1f}s] real−comandado: dx={inf['err'][0]*100:+5.1f} cm "
+                  f"dy={inf['err'][1]*100:+5.1f} cm dψ={math.degrees(inf['err'][2]):+5.1f}° "
+                  f"η(avance,giro)=({inf['eta'][0]:.2f},{inf['eta'][1]:.2f}) "
+                  f"-> pose est=({inf['est'][0]:+.2f},{inf['est'][1]:+.2f},{math.degrees(inf['est'][2]):+.0f}°) "
+                  f"nueva duración={inf['duracion']:.1f} s{'  (último)' if inf['final'] else ''}")
+
+        q_d, qd_d, tau_ff = plan.interpolar(t)
+
+        q_act  = {l: ctrl.leer_q(l)      for l in legs}
+        qd_act = {l: ctrl.leer_qd(l, dt) for l in legs}
+
+        tau_cmd = ctrl.aplicar(q_d, qd_d, tau_ff, q_act, qd_act, solo_ff=solo_ff, t=t)
+
+        _, R_k, com = leer_estado(self_node)            # R actual (antes se reutilizaba la inicial)
+        roll, pitch, psi = actitud_y_rumbo(R_k, up, marco)
+        com_r = marco.a_ref(com)
+
+        com_m, _ = com_robot_cuerpo(q_act)
+        pies_b = {l: a_marco_cuerpo(cinematica_directa(*q_act[l], left='left' in l), l) for l in legs}
+        z_des = {l: plan.p_des[l][min(k, plan.N - 1)][2] - plan.nominal[l][2] for l in legs}
+        apoyo = [l for l in legs if z_des[l] <= ALTURA_MIN_AIRE]
+        margen = margen_estabilidad(com_m[:2], [pies_b[l][:2] for l in apoyo]) if len(apoyo) >= 3 else float('nan')
+
+        log['t'].append(t); log['com_ref'].append(com_r)
+        log['psi'].append(psi); log['roll'].append(roll); log['pitch'].append(pitch)
+        log['margen'].append(margen)
+        for l in legs:
+            log['q_des'][l].append(q_d[l].copy())
+            log['q_real'][l].append(q_act[l].copy())
+            log['qd_des'][l].append(qd_d[l].copy())
+            log['qd_real'][l].append(qd_act[l].copy())
+            log['tau_ff'][l].append(tau_ff[l].copy())
+            log['tau_cmd'][l].append(tau_cmd[l].copy())
+            tau_m_l = spot.legs[l].get_torque_feedback()
+            log['tau_med'][l].append(tau_m_l)
+            ctrl.registrar_tau(l, tau_m_l)
+            log['pie_ref'][l].append(marco.a_ref(pie_a_mundo(
+                self_node, cinematica_directa(*q_act[l], left='left' in l), l)))
+
+        if k % (TRAZA_CADA * escala_paso) == 0:
+            for l in legs:
+                trazas[l].agregar(pie_a_mundo(self_node,
+                    cinematica_directa(*q_act[l], left='left' in l), l))
+            traza_com.agregar(a_suelo(com, 0.008))
+        if GRAFICO_EN_VIVO and k % (LIVE_CADA * escala_paso) == 0:
+            actualizar_figura_caminar(ax3d, lineas3d, log['com_ref'],
+                                      {l: log['pie_ref'][l] for l in legs}, L_ref, lim=lim)
+            fig3d.canvas.draw_idle(); plt.pause(PAUSA_GRAFICO)
+
+        if k % int(5.0 / dt) == 0:
+            e_max = max(np.max(np.abs(q_d[l] - q_act[l])) for l in legs)
+            tau_med_list = [spot.legs[l].get_torque_feedback() for l in legs]
+            tau_med_max = max((np.nanmax(np.abs(tm)) for tm in tau_med_list
+                               if np.isfinite(tm).any()), default=0.0)
+            tau_cmd_max = max(np.max(np.abs(tau_cmd[l])) for l in legs)
+            extra_txt = ""
+            if ruta is not None:
+                kk = min(k, len(ruta['x']) - 1)
+                extra_txt = (f" pos=({com_r[0]:+.2f},{com_r[1]:+.2f}) plan=({ruta['x'][kk]:+.2f},{ruta['y'][kk]:+.2f}) "
+                             f"ψ={math.degrees(psi):+5.1f}°")
+            print(f"  t={t:5.1f}s avance={com_r[0]:.2f} m  |e_q|max={math.degrees(e_max):5.2f}°  "
+                  f"|τ_cmd|max={tau_cmd_max:5.1f}  |τ_med|max={tau_med_max:5.1f} N·m  "
+                  f"margen={margen*1000:+5.0f} mm  roll={math.degrees(roll):+4.1f} pitch={math.degrees(pitch):+4.1f}"
+                  + extra_txt)
+
+        if robot.step(TIME_STEP) == -1:
+            break
+
+    #  RESULTADOS
+    if len(log['t']) < 2: return
+    t = np.array(log['t']); com_ref = np.array(log['com_ref']); e_lat = com_ref[:, 1]
+    print(f"\n===== RESULTADOS ({etiqueta} -- par puro) =====")
+    print(f"Avance total: {com_ref[-1, 0] - com_ref[0, 0]:.3f} m")
+    ruta_plot = None
+    if ruta is not None:
+        ruta_plot = dict(ruta)                      # S, ω, t = comandos realmente ejecutados
+        ruta_plot.update(x=ruta0['x'], y=ruta0['y'], psi=ruta0['psi'], dist=ruta0['dist'],
+                         t_plan=ruta0['t'],         # x, y, ψ, dist = plan inicial en lazo abierto
+                         replans=np.array([[r['t'], r['est'][0], r['est'][1]] for r in replans]).reshape(-1, 3))
+    if ruta is None:
+        print(f"Lateral CoG: RMS={np.sqrt(np.mean(e_lat**2))*1000:.1f} mm  "
+              f"max={np.max(np.abs(e_lat))*1000:.1f} mm")
+    else:
+        e_fin = float(np.hypot(*(com_ref[-1, :2] - obj_rel)))
+        n = min(len(t), len(ruta_plot['t_plan']))
+        e_ruta = np.hypot(com_ref[:n, 0] - ruta_plot['x'][:n], com_ref[:n, 1] - ruta_plot['y'][:n])
+        print(f"Destino=({obj_rel[0]:+.2f},{obj_rel[1]:+.2f}) m | final=({com_ref[-1,0]:+.3f},{com_ref[-1,1]:+.3f}) m "
+              f"-> error al destino = {e_fin*100:.1f} cm (tolerancia {OBJETIVO_TOL*100:.0f} cm)")
+        print(f"Desviación real vs plan inicial (lazo abierto): RMS={np.sqrt(np.mean(e_ruta**2))*1000:.0f} mm "
+              f"max={np.max(e_ruta)*1000:.0f} mm")
+    mm = np.array(log['margen']); mm = mm[np.isfinite(mm)]
+    if mm.size:
+        print(f"Margen estabilidad mín: {np.min(mm)*1000:.0f} mm")
+    for l in legs:
+        tau = np.array(log['tau_med'][l])
+        if np.isfinite(tau).any():
+            pico = np.nanmax(np.abs(tau), axis=0)
+            sat  = np.nanmean(np.abs(tau) >= 0.98 * tau_max_motor) * 100
+        else:
+            pico = np.array([np.nan]*3); sat = float('nan')
+        err_q   = np.array(log['q_real'][l]) - np.array(log['q_des'][l])
+        rms_q   = np.sqrt(np.mean(err_q**2, axis=0))
+        err_tau = np.array(log['tau_cmd'][l]) - np.array(log['tau_med'][l])
+        rms_tau = np.sqrt(np.nanmean(err_tau**2, axis=0))
+        print(f"  {LEG_KEY[l]}: |τ_med|pico=({pico[0]:.2f},{pico[1]:.2f},{pico[2]:.2f}) N·m  "
+              f"saturado={sat:4.1f}%  "
+              f"rms(q_err)={np.degrees(rms_q[0]):.2f}/{np.degrees(rms_q[1]):.2f}/{np.degrees(rms_q[2]):.2f}°  "
+              f"rms(τ_cmd−τ_med)={rms_tau[0]:.2f}/{rms_tau[1]:.2f}/{rms_tau[2]:.2f} N·m")
+
+    ctrl.resumen()
+
+    # - gráficos -
+    fig = plt.figure(figsize=(9, 7), num='Trayectoria 3D')
+    ax3d2 = fig.add_subplot(1, 1, 1, projection='3d')
+    if obj_rel is None:
+        ax3d2.plot([0, L_ref], [0, 0], [0, 0], 'r--', label='ideal')
+        titulo = f'Caminar por par 3D ({perfil}) | RMS lateral = {np.sqrt(np.mean(e_lat**2))*1000:.1f} mm'
+    else:
+        ax3d2.plot([0, obj_rel[0]], [0, obj_rel[1]], [0, 0], 'r--', label='línea al destino')
+        ax3d2.scatter([obj_rel[0]], [obj_rel[1]], [0], color='r', marker='x', s=60, label='destino')
+        titulo = f'Ir a punto 3D ({perfil}) | error final = {e_fin*100:.1f} cm'
+    for l in legs:
+        pr = np.array(log['pie_ref'][l])
+        ax3d2.plot(pr[:, 0], pr[:, 1], pr[:, 2], color=COLORES[l], lw=1, label=LEG_KEY[l])
+    ax3d2.plot(com_ref[:, 0], com_ref[:, 1], com_ref[:, 2], 'k-', lw=2, label='CoG')
+    ax3d2.legend(fontsize=7, ncol=3)
+    ax3d2.set_title(titulo)
+    ax3d2.set_xlabel('x'); ax3d2.set_ylabel('y'); ax3d2.set_zlabel('z')
+
+    graficar_por_joint(ctrl, log, legs, tau_max_motor, sufijo=sufijo)
+    graficar_histogramas(ctrl, legs, sufijo=sufijo)
+    graficar_velocidad(log, legs, prefijo=f'spot_velocidad{sufijo}')
+    if ruta is not None:
+        graficar_ruta_xy(log, ruta_plot, legs)
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(CARPETA_SALIDA, prefijo + '.png'), dpi=150)
+
+    extra = {'t': t, 'com_ref': com_ref, 'dt': dt, 'tau_max_motor': tau_max_motor,
+             'psi': np.array(log['psi']), 'roll': np.array(log['roll']), 'pitch': np.array(log['pitch'])}
+    if ruta is not None:
+        for kk in ('S', 'omega', 'x', 'y', 'psi', 'dist'):
+            extra[f'ruta_{kk}'] = ruta_plot[kk]
+        extra['replans'] = ruta_plot['replans']
+        extra['objetivo'] = obj_rel
+    for l in legs:
+        k_ = LEG_KEY[l]
+        extra[f'q_des_{k_}']  = np.array(log['q_des'][l])
+        extra[f'q_real_{k_}'] = np.array(log['q_real'][l])
+        extra[f'qd_des_{k_}'] = np.array(log['qd_des'][l])
+        extra[f'qd_real_{k_}']= np.array(log['qd_real'][l])
+        extra[f'tau_ff_{k_}'] = np.array(log['tau_ff'][l])
+        extra[f'tau_cmd_{k_}']= np.array(log['tau_cmd'][l])
+        extra[f'tau_med_{k_}']= np.array(log['tau_med'][l])
+        extra[f'pie_ref_{k_}']= np.array(log['pie_ref'][l])
+        extra[f'err_q_{k_}']  = ctrl.historial(l, 'q')
+        extra[f'err_qd_{k_}'] = ctrl.historial(l, 'qd')
+        extra[f'err_tau_{k_}']= ctrl.historial(l, 'tau')
+    np.savez(os.path.join(CARPETA_SALIDA, prefijo + '.npz'), **extra)
+
+    plan_dict = {'t': plan.t}
+    for l in legs:
+        k_ = LEG_KEY[l]
+        plan_dict[f'p_des_{k_}']   = plan.p_des[l]
+        plan_dict[f'z_perfil_{k_}']= plan.z_perfil[l]
+        plan_dict[f'q_des_{k_}']   = plan.q_des[l]
+        plan_dict[f'qd_des_{k_}']  = plan.qd_des[l]
+        plan_dict[f'qdd_des_{k_}'] = plan.qdd_des[l]
+        plan_dict[f'tau_ff_{k_}']  = plan.tau_ff[l]
+        plan_dict[f'Fz_des_{k_}']  = plan.Fz_des[l]
+    np.savez(os.path.join(CARPETA_SALIDA, 'spot_caminar_plan' + sufijo + '.npz'), **plan_dict)
+
+    plt.ioff()
+    if MOSTRAR_AL_FINAL: plt.show()
+
+
+#  MAIN
+def main():
+    modo = normalizar_modo(MODO)
+    if   modo == 'NPZ':           main_npz()
+    elif modo == 'CAMINAR_LENTO': main_caminar_lento()
+    elif modo == 'DIN_RAPIDA':    main_caminar_dinamico('rapida')
+    elif modo == 'DIN_LENTA':     main_caminar_dinamico('lenta')
+    elif modo == 'DIN_NORMAL':    main_caminar_dinamico('normal')
+    elif modo == 'DIN_PUNTO':     main_caminar_dinamico(PERFIL_IR_A_PUNTO, objetivo=OBJETIVO_XY)
+    else:                         main_caminar()
+
+
+if __name__ == "__main__":
+
+    main()
