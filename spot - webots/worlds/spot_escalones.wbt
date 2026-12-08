@@ -1,0 +1,98 @@
+#VRML_SIM R2025a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/boston_dynamics/spot/protos/Spot.proto"
+
+WorldInfo {
+  basicTimeStep 2
+}
+Viewpoint {
+  orientation -0.3998 0.4167 0.8164 1.7317
+  position -0.1 -6.5 8
+  follow "Spot"
+}
+TexturedBackground {
+}
+TexturedBackgroundLight {
+}
+RectangleArena {
+  translation 0 0 -0.74
+  floorSize 10 4
+  wallHeight 1
+}
+DEF ESCALON_1 Solid {
+  translation -0.4500 0 -0.6400
+  children [
+    Shape {
+      appearance PBRAppearance {
+        baseColor 0.80 0.62 0.38
+        roughness 0.9
+        metalness 0
+      }
+      geometry Box { size 1.5 3.6 0.2000 }
+    }
+  ]
+  name "escalon_1"
+  boundingObject Box { size 1.5 3.6 0.2000 }
+}
+DEF ESCALON_2 Solid {
+  translation 1.0500 0 -0.5400
+  children [
+    Shape {
+      appearance PBRAppearance {
+        baseColor 0.70 0.52 0.30
+        roughness 0.9
+        metalness 0
+      }
+      geometry Box { size 1.5 3.6 0.4000 }
+    }
+  ]
+  name "escalon_2"
+  boundingObject Box { size 1.5 3.6 0.4000 }
+}
+DEF ESCALON_3 Solid {
+  translation 2.5500 0 -0.4400
+  children [
+    Shape {
+      appearance PBRAppearance {
+        baseColor 0.58 0.42 0.24
+        roughness 0.9
+        metalness 0
+      }
+      geometry Box { size 1.5 3.6 0.6000 }
+    }
+  ]
+  name "escalon_3"
+  boundingObject Box { size 1.5 3.6 0.6000 }
+}
+Spot {
+  hidden position_0_0 -0.004627237353126645
+  hidden position_0_1 -0.000636779161363954
+  hidden position_0_2 -0.006620749528958747
+  hidden position_0_3 0.0029960282457430166
+  hidden rotation_18 0 0 -1 0.0046272373530887945
+  hidden position_18_0 -0.2648196982299469
+  hidden rotation_19 -1 0 0 0.2648196982299468
+  hidden position_19_1 0.3394129915388249
+  hidden rotation_21 1 0 0 0.3394129915388244
+  hidden rotation_22 0 0 -0.9999999999999999 0.0006367791612312649
+  hidden position_22_0 -0.2735345780035141
+  hidden rotation_23 -1 0 0 0.2735345780035149
+  hidden position_23_1 0.3427407550745625
+  hidden rotation_25 1 0 0 0.3427407550745624
+  hidden rotation_26 0 0 -0.9999999999999999 0.006620749528937534
+  hidden position_26_0 -0.25611904891912385
+  hidden rotation_27 -1 0 0 0.25611904891912435
+  hidden position_27_1 0.38135180976602534
+  hidden rotation_29 1 0 0 0.3813518097660254
+  hidden rotation_30 0 0 1 0.002996028245733626
+  hidden position_30_0 -0.26490502359245927
+  hidden rotation_31 -1 0 0 0.2649050235924599
+  hidden position_31_1 0.38432684903978737
+  hidden rotation_33 1 0 0 0.3843268490397874
+  translation -2.6 0 -0.23
+  controller "escalones"
+  supervisor TRUE
+}

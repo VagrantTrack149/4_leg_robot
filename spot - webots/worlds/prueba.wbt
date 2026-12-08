@@ -1,0 +1,139 @@
+#VRML_SIM R2025a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/appearances/protos/ThreadMetalPlate.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/appearances/protos/Roughcast.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/boston_dynamics/spot/protos/Spot.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/stairs/protos/StraightStairs.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/appearances/protos/GalvanizedMetal.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/stairs/protos/StraightStairsRail.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/factory/containers/protos/WoodenBox.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/factory/containers/protos/PlasticCrate.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/traffic/protos/TrafficCone.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/obstacles/protos/OilBarrel.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/factory/containers/protos/CardboardBox.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/factory/tools/protos/PlatformCart.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/factory/pallet/protos/WoodenPalletStack.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/toys/protos/RubberDuck.proto"
+
+
+WorldInfo {
+  basicTimeStep 2
+}
+Viewpoint {
+  orientation -0.39982247625814815 0.4166661456501644 0.8164136883638335 1.7316744285432712
+  position 3.084836339224171 -10.445368621855447 14.38235299823196
+  follow "Spot"
+}
+TexturedBackground {
+  texture "factory"
+  skybox FALSE
+}
+TexturedBackgroundLight {
+  texture "factory"
+}
+RectangleArena {
+  translation 0 0 -0.74
+  floorSize 10 10
+  wallHeight 1
+}
+  wallThickness 0.1
+  wallHeight 3.4
+  wallAppearance Roughcast {
+    colorOverride 0.662745 0.662745 0.662745
+    textureTransform TextureTransform {
+      scale 10 10
+    }
+  }
+}
+Spot {
+      translation 0.0000 0.0000 -0.23
+      hidden position_0_0 -0.004627237353126645
+      hidden position_0_1 -0.000636779161363954
+      hidden position_0_2 -0.006620749528958747
+      hidden position_0_3 0.0029960282457430166
+      hidden rotation_18 0 0 -1 0.0046272373530887945
+      hidden position_18_0 -0.2648196982299469
+      hidden rotation_19 -1 0 0 0.2648196982299468
+      hidden position_19_1 0.3394129915388249
+      hidden rotation_21 1 0 0 0.3394129915388244
+      hidden rotation_22 0 0 -0.9999999999999999 0.0006367791612312649
+      hidden position_22_0 -0.2735345780035141
+      hidden rotation_23 -1 0 0 0.2735345780035149
+      hidden position_23_1 0.3427407550745625
+      hidden rotation_25 1 0 0 0.3427407550745624
+      hidden rotation_26 0 0 -0.9999999999999999 0.006620749528937534
+      hidden position_26_0 -0.25611904891912385
+      hidden rotation_27 -1 0 0 0.25611904891912435
+      hidden position_27_1 0.38135180976602534
+      hidden rotation_29 1 0 0 0.3813518097660254
+      hidden rotation_30 0 0 1 0.002996028245733626
+      hidden position_30_0 -0.26490502359245927
+      hidden rotation_31 -1 0 0 0.2649050235924599
+      hidden position_31_1 0.38432684903978737
+      hidden rotation_33 1 0 0 0.3843268490397874
+      controller "prueba_opti"
+      supervisor TRUE
+    }
+WoodenBox {
+  translation 5.4791 -1.2224 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_1"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation 7.1720 3.9474 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_2"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation -8.1165 9.5124 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_3"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation 5.2228 5.7213 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_4"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation -7.4377 -0.9923 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_5"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation -2.5840 8.5353 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_6"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation 2.8773 6.4552 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_7"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation -1.1317 -5.4552 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_8"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation 1.0917 -8.7237 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_9"
+  size 0.5 0.5 0.5
+}
+WoodenBox {
+  translation 6.5526 2.6333 -0.5
+  rotation 0 0 1 0
+  name "Box_Obstacle_10"
+  size 0.5 0.5 0.5
+}

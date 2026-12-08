@@ -1,0 +1,5 @@
+Set-Content .gitignore "**/*.npz"
+__pycache__/
+*.pyc
+db/
+incremental_db/

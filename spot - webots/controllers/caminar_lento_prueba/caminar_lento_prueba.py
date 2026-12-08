@@ -8,6 +8,10 @@ CONTROLADOR WEBOTS -- SPOT (CUADRUPEDO) CON CUATRO MODOS
                         fase 1 -> p_des(t), q_des(t), qd_des(t), tau_ff(t) [Euler-Lagrange]
                         fase 2 -> setPosition(inf)+setVelocity(max)+setTorque(tau_ff + Kp*e + Kd*ed)
 
+  MODO_REPETIR      : REPRODUCE una corrida dinámica ya grabada, en tiempo real y SIN cálculos
+                        (sin planificador, sin cinemática inversa, sin dinámica, sin replanificar).
+                        Cada corrida dinámica guarda spot_repeticion_*.npz (ver GRABAR_REPETICION).
+
 Requiere cuadrupedo.py en la misma carpeta.
 
 ORQUESTACIÓN POR VELOCIDAD / TIEMPO (modos dinámicos)
@@ -17,9 +21,14 @@ ORQUESTACIÓN POR VELOCIDAD / TIEMPO (modos dinámicos)
     "Recorrer puntos dinámico" x1 y1 x2 y2 ... [tiempo] -> recorre la lista en orden (o edita PUNTOS_XY)
     "Caminar dinámico normal" [tiempo] [dist] -> recorre `dist` m (por defecto la del preset) en `tiempo` s
     VELOCIDAD_OBJETIVO = 0.06                 -> fija la velocidad directamente (manda sobre el tiempo)
+
+REPETICIÓN
+    Repetir [archivo.npz]                     -> reproduce la grabación indicada (o la más reciente si no se da)
+    (o MODO = MODO_REPETIR y ARCHIVO_REPETICION = "ruta.npz" en este archivo)
 """
 from controller import Supervisor
-import math, sys, os, unicodedata
+import math, sys, os, unicodedata, json, glob
+from datetime import datetime
 from collections import deque
 import numpy as np
 import matplotlib.pyplot as plt
@@ -32,7 +41,7 @@ except Exception as _e:
     cuad = None
     print(f"AVISO: no se pudo importar cuadrupedo.py ({_e}).")
 
-TIME_STEP = 8
+TIME_STEP = 2
 
 #  MODO
 MODO_NPZ           = "Trayectoria NPZ"
@@ -44,19 +53,20 @@ MODO_DIN_NORMAL    = "Caminar dinámico normal"
 MODO_DIN_LENTA     = "Caminar dinámico lento"
 MODO_DIN_PUNTO     = "Ir a punto dinámico"
 MODO_DIN_PUNTOS    = "Recorrer puntos dinámico"
+MODO_REPETIR       = "Repetir"
 
-# --- destino para MODO_DIN_PUNTO ---
+#  destino para MODO_DIN_PUNTO 
 OBJETIVO_XY     = (3.0, 0.0)    # [m]  (x adelante, y izquierda +)
 OBJETIVO_MARCO  = 'mundo'        # 'inicio' = marco del robot al arrancar | 'mundo' = ejes del mundo
 PERFIL_IR_A_PUNTO = 'normal'     # 'lenta' | 'normal' | 'rapida'
 OBJETIVO_TOL    = 0.15          # [m] radio de llegada
-# --- MODO_DIN_PUNTOS: lista de puntos (x, y) que se recorren en orden (mismo marco que OBJETIVO_MARCO) ---
-PUNTOS_XY       = [(3.0, 0.0), (3.0, 3.0), (0.0, 3.0)]
+#  MODO_DIN_PUNTOS: lista de puntos (x, y) que se recorren en orden (mismo marco que OBJETIVO_MARCO) 
+PUNTOS_XY       =  [(0.0000, 0.0000),(0.5015, -0.2280),(1.1371, -0.4014),(2.0667, -0.3194),(2.2938, -0.1813),(2.7263, 0.4635),(2.9554, 1.4520),(3.0000, 3.0000)]
 LIMITAR_RADIO_GIRO = True       # limita la velocidad al girar para que el radio de giro no supere dist/2 (evita orbitar un punto)
 PUNTOS_PARAR    = False         # False = pasa de largo por los intermedios | True = se detiene en cada uno
 PUNTOS_RADIO_PASO = 0.20        # [m] un punto intermedio cuenta como alcanzado al pasar a menos de esto
 PAUSA_PUNTOS    = None          # [s] pausa en cada punto si PUNTOS_PARAR (None = un ciclo: recentra las patas)
-# --- Orquestación por VELOCIDAD / TIEMPO (None = usar el preset del modo) ---
+#  Orquestación por VELOCIDAD / TIEMPO (None = usar el preset del modo) 
 VELOCIDAD_OBJETIVO = None       # [m/s] velocidad de marcha deseada; manda sobre el tiempo
 TIEMPO_OBJETIVO    = None       # [s]   ir a punto: tiempo para LLEGAR | rectas: tiempo para recorrer DISTANCIA_RECTA
 DISTANCIA_RECTA    = None       # [m]   rectas: distancia a cubrir (None = la del preset: v_preset · T_CAMINATA_preset)
@@ -75,9 +85,26 @@ ETA_PRIOR_AVANCE = 0.80         # eficiencia supuesta al planificar la ruta inic
 ETA_PRIOR_GIRO   = 0.60         #   conservadora: así la ruta de referencia es alcanzable; se afina sola
                                 #   con las líneas [REPLAN] η(avance,giro) de la consola
 
+#  REPETICIÓN (grabar y reproducir sin cálculos) 
+GRABAR_REPETICION   = True      # las corridas dinámicas guardan spot_repeticion_*.npz con todos los datos
+CARPETA_GRABACIONES = os.path.dirname(os.path.abspath(__file__))
+ARCHIVO_REPETICION  = None      # .npz a reproducir con MODO_REPETIR (None = la grabación más reciente)
+REPLAY_MODO         = 'par'     # 'par'         = el MISMO PD de la corrida original, pero con las referencias grabadas
+                                #                 (q_des, qd_des, tau_ff): sin planificador, IK ni dinámica. Recomendado.
+                                # 'posicion'    = control por posición hacia los q_des grabados (como Caminar); sin cálculos
+                                # 'par_abierto' = reaplica los pares grabados sin realimentación. DIVERGE: la marcha es
+                                #                 inestable en lazo abierto y cualquier diferencia mínima se amplifica
+REPLAY_TIEMPO_REAL  = True      # pide a Webots el modo de simulación en tiempo real
+REPLAY_RESTAURAR_POSE = True    # si la pose inicial difiere de la grabada, la restaura antes de empezar
+REPLAY_VERIFICAR    = True      # mide cuánto se aleja la repetición de la corrida original (solo lectura de sensores)
+REPLAY_TRAZAS       = True      # dibuja en Webots los rastros grabados (nodos WREP_*)
+
 FACTOR_TIEMPO_LENTO = 10.0
 CONTROL_ACTIVO = True
-MODO = MODO_DIN_PUNTO
+
+###########################
+MODO = MODO_REPETIR
+###########################
 _NUMS = []
 if len(sys.argv) > 1:
     def _es_num(s):
@@ -91,6 +118,7 @@ if len(sys.argv) > 1:
 
 def normalizar_modo(valor):
     txt = unicodedata.normalize('NFD', str(valor)).encode('ascii','ignore').decode().lower().strip()
+    if txt.split()[:1] and txt.split()[0].startswith(('repet', 'replay', 'reprod')): return 'REPETIR'
     if 'npz' in txt or 'trayectoria' in txt: return 'NPZ'
     if 'puntos' in txt or 'recorr' in txt or 'waypoint' in txt: return 'DIN_PUNTOS'
     if 'dinam' in txt:
@@ -152,20 +180,20 @@ USAR_TORQUE_FEEDBACK = True
 ANALISIS_DINAMICA = True
 ACELERACION_MOTOR = None
 
-GRAFICO_EN_VIVO = True
-LIVE_CADA = 10
-TRAZA_CADA = 2
+GRAFICO_EN_VIVO = False
+LIVE_CADA = 60
+TRAZA_CADA = 10
 MOSTRAR_AL_FINAL = True
 CARPETA_SALIDA = os.path.dirname(os.path.abspath(__file__))
 
-# --- Control por par puro (computed torque) ---
+#  Control por par puro (computed torque) 
 KP_TORQUE_DIN   = 120.0   # [N·m/rad]
 KD_TORQUE_DIN   = 12.0    # [N·m·s/rad]
 TAU_CMD_MAX_DIN = 45.0    # [N·m]
 ALPHA_QD_FILTRO = 0.35    # filtro exp. para qd estimado
 N_WARMUP_TORQUE = 5       # pasos solo τ_ff antes del PD
 
-# --- Perfiles de marcha dinámica (la 'normal' son los valores configurados arriba) ---
+#  Perfiles de marcha dinámica (la 'normal' son los valores configurados arriba) 
 PERFILES_MARCHA = {
     'lenta':  dict(LARGO_PASO=0.10, ALTURA_PASO=0.05, T_CICLO=4.0, DUTY=0.80, T_CAMINATA=60.0),
     'normal': dict(LARGO_PASO=LARGO_PASO, ALTURA_PASO=ALTURA_PASO, T_CICLO=T_CICLO,
@@ -253,7 +281,7 @@ def resolver_velocidad(perfil, d0=None, pts=None, dt=None):
     """Decide (v, T_caminata) según VELOCIDAD_OBJETIVO / TIEMPO_OBJETIVO. None = usar el preset tal cual."""
     p = PERFILES_MARCHA[perfil]
     v_pre = p['LARGO_PASO'] / (p['DUTY'] * p['T_CICLO']); T_def = p['T_CAMINATA']
-    if d0 is None:                                              # ---- rectas ----
+    if d0 is None:                                              # - rectas -
         if VELOCIDAD_OBJETIVO is not None:
             return float(VELOCIDAD_OBJETIVO), (TIEMPO_OBJETIVO if TIEMPO_OBJETIVO else T_def), None
         if TIEMPO_OBJETIVO is not None:
@@ -265,7 +293,7 @@ def resolver_velocidad(perfil, d0=None, pts=None, dt=None):
                       f"({V_MIN}-{V_MAX} m/s); con v={v:.3f} m/s se recorrerán ≈{D_ach:.2f} m.")
             return v, float(TIEMPO_OBJETIVO), D
         return None, None, None
-    if VELOCIDAD_OBJETIVO is not None:                          # ---- ir a punto ----
+    if VELOCIDAD_OBJETIVO is not None:                          # - ir a punto -
         return float(VELOCIDAD_OBJETIVO), None, None
     if TIEMPO_OBJETIVO is not None:
         if pts is not None and dt is not None:
@@ -1081,7 +1109,7 @@ def fuerza_contacto(q, tau_libre, tau_med, left):
 
 def analisis_dinamico(log, estat, legs, dt, tau_max, peso):
     t = np.array(log['t']); n = {1:'abduccion',2:'rotacion',3:'codo'}; out = {}
-    print("\n===== DIAGNOSTICO DINAMICA =====")
+    print("\n DIAGNOSTICO DINAMICA ")
     if estat is not None and len(estat['q'][legs[0]]) > 3:
         print("A) DE PIE Y QUIETO:")
         q_m = {l: np.mean(estat['q'][l], axis=0) for l in legs}
@@ -1339,7 +1367,7 @@ class ControladorTorque:
         self.alpha   = alpha
         self._q_prev = {l: None for l in self.legs}
         self._qd_f   = {l: np.zeros(3) for l in self.legs}
-        # --- registro de errores (se llena solo en cada llamada) ---
+        #  registro de errores (se llena solo en cada llamada) 
         self.t_err    = []                                  # tiempos [s]
         self.err_q    = {l: [] for l in self.legs}          # q_des  - q_real   [rad]
         self.err_qd   = {l: [] for l in self.legs}          # qd_des - qd_real  [rad/s]
@@ -1390,7 +1418,7 @@ class ControladorTorque:
         tm = np.asarray(tau_med, dtype=float).reshape(3)
         self.err_tau[l].append(self._tau_cmd_ult[l] - tm)
 
-    # ---------- consulta de errores ----------
+    # - consulta de errores -
     def historial(self, l, tipo='q'):
         """Devuelve array (N,3) con el error de la pata l. tipo: 'q' | 'qd' | 'tau'."""
         d = {'q': self.err_q, 'qd': self.err_qd, 'tau': self.err_tau}[tipo]
@@ -1408,7 +1436,7 @@ class ControladorTorque:
     def resumen(self):
         """Imprime tabla de error por pata y articulación."""
         nombres = ['abducción', 'rotación', 'codo']
-        print("\n===== ERROR DE SEGUIMIENTO (controlador) =====")
+        print("\n ERROR DE SEGUIMIENTO (controlador) ")
         print("  q: deseada − real [°]   |   τ: cmd − medido [N·m]")
         for l in self.legs:
             sq, st = self.estadisticas(l, 'q'), self.estadisticas(l, 'tau')
@@ -1418,7 +1446,7 @@ class ControladorTorque:
                       f"max={np.degrees(sq['max'][j]):6.3f}  "
                       f"media={np.degrees(sq['media'][j]):+7.3f}   |   "
                       f"τ: rms={st['rms'][j]:6.2f}  max={st['max'][j]:6.2f}")
-        print("  --- Global (4 patas) ---")
+        print("   Global (4 patas) ")
         for j, n in enumerate(nombres):
             e = np.concatenate([self.historial(l, 'q')[:, j] for l in self.legs])
             et = np.concatenate([self.historial(l, 'tau')[:, j] for l in self.legs])
@@ -1511,7 +1539,7 @@ def graficar_histogramas(ctrl, legs, carpeta=None, guardar=True, bins=60, sufijo
             fig.savefig(os.path.join(carpeta, f'spot_error_hist_{arch}{sufijo}.png'), dpi=150)
         figs.append(fig)
 
-    # --- resumen: caja por articulación, agrupado por pata ---
+    #  resumen: caja por articulación, agrupado por pata 
     fig, axs = plt.subplots(1, 2, figsize=(13, 5), num='Resumen error por joint')
     for ax, (tipo, fac, unidad, tit) in zip(axs, [('q', 180/np.pi, '°', 'error de posición'),
                                                    ('tau', 1.0, 'N·m', 'error de par τ_cmd − τ_med')]):
@@ -1683,7 +1711,7 @@ def main_caminar():
         pos, R, com = leer_estado(self_node)
         roll, pitch, psi = actitud_y_rumbo(R, up, marco)
         com_r = marco.a_ref(com); e_lat = com_r[1]; q_real = q_sensores()
-        # --- velocidad articular estimada (q̇_real) ---
+        #  velocidad articular estimada (q̇_real) 
         for l in legs:
             if qd_prev[l] is None:
                 qd_prev[l] = q_real[l].copy()
@@ -1727,7 +1755,7 @@ def main_caminar():
             try: q = cinematica_inversa(cuerpo_a_local(obj[l], l), q_cmd[l], left)
             except ValueError: log['ik_fallos'] += 1; q = q_cmd[l]
             q_cmd[l] = q
-            # --- velocidad articular deseada (q̇_des, derivada de la consigna q_cmd) ---
+            #  velocidad articular deseada (q̇_des, derivada de la consigna q_cmd) 
             if q_cmd_prev[l] is None:
                 q_cmd_prev[l] = q_cmd[l].copy()
                 qd_d = np.zeros(3)
@@ -1761,7 +1789,7 @@ def main_caminar():
         if robot.step(TIME_STEP) == -1: break
     if len(log['t']) < 2: return
     com_ref = np.array(log['com_ref']); e = com_ref[:,1]
-    print("\n===== RESULTADOS =====")
+    print("\n RESULTADOS ")
     print(f"Avance total: {com_ref[-1,0]-com_ref[0,0]:.3f} m | IK fallidas: {log['ik_fallos']}")
     print(f"Lateral CoG: RMS={math.sqrt(float(np.mean(e**2)))*1000:.1f} mm max={np.max(np.abs(e))*1000:.1f} mm")
     e_c = np.array(log['e_ctrl'])
@@ -1990,7 +2018,7 @@ def graficar_ruta_xy(log, ruta, legs, carpeta=None, guardar=True, sufijo=''):
     tp = ruta.get('t_plan', ruta['t'])
     n = min(len(t), len(tp))
     obj = ruta['objetivo']
-    # ---- ventana 1: vista superior ----
+    # - ventana 1: vista superior -
     fig, ax = plt.subplots(figsize=(8, 7), num='Ir a punto: ruta XY')
     for l in legs:
         pr = np.array(log['pie_ref'][l]); ax.plot(pr[:, 0], pr[:, 1], color=COLORES[l], lw=0.6, alpha=0.5)
@@ -2018,7 +2046,7 @@ def graficar_ruta_xy(log, ruta, legs, carpeta=None, guardar=True, sufijo=''):
     ax.axis('equal'); ax.grid(alpha=0.3); ax.legend(fontsize=8)
     fig.tight_layout()
     if guardar: fig.savefig(os.path.join(carpeta, f'spot_ir_a_punto_ruta{sufijo}.png'), dpi=150)
-    # ---- ventana 2: series ----
+    # - ventana 2: series -
     fig2, axs = plt.subplots(4, 1, figsize=(11, 10), sharex=True, num='Ir a punto: series')
     axs[0].plot(t, np.degrees(psi), label='ψ real'); axs[0].plot(tp, np.degrees(ruta['psi']), '--', label='ψ plan inicial')
     axs[0].set_ylabel('rumbo [°]'); axs[0].legend(fontsize=8)
@@ -2130,7 +2158,7 @@ def replanificar_ruta(ruta, plan, nominal, log, k, dt, peso, obj_rel):
         eta_v = float(np.clip(0.7 * eta_v + 0.3 * v_real / v_cmd, 0.3, 1.3))
     if abs(w_cmd) > 0.01:
         eta_w = float(np.clip(0.7 * eta_w + 0.3 * w_real / w_cmd, 0.3, 1.3))
-    # --- lazo de balanceo: k sube si el margen real es bajo, baja si sobra ---
+    #  lazo de balanceo: k sube si el margen real es bajo, baja si sobra 
     sk_old = ruta.get('sway_k')
     k_old = float(sk_old[min(i0, len(sk_old) - 1)]) if sk_old is not None else 1.0
     k_new, m_min = k_old, float('nan')
@@ -2145,7 +2173,7 @@ def replanificar_ruta(ruta, plan, nominal, log, k, dt, peso, obj_rel):
     if 'wp' in ruta:                  # estado de la lista de puntos en la muestra de arranque del replan
         ts_ = ruta['t_stop'][i0]
         ws = dict(wp0=int(ruta['wp'][i0]), fase0=int(ruta['fase'][i0]), t_stop0=(None if np.isnan(ts_) else float(ts_)))
-    # --- lazo de velocidad: ajusta la zancada de crucero para llegar en TIEMPO_OBJETIVO ---
+    #  lazo de velocidad: ajusta la zancada de crucero para llegar en TIEMPO_OBJETIVO 
     S_c, t_obj, est_c = ruta.get('S_cruise', LARGO_PASO), ruta.get('t_obj'), ''
     if t_obj is not None and (ruta.get('t_arribo') is None or k * dt < ruta['t_arribo']):
         S_new, est_c = elegir_crucero(pts_r, nominal, dt, eta_v, eta_w, ruta.get('ref'), i0, est,
@@ -2189,11 +2217,16 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
     legs = spot.leg_names
     robot.step(TIME_STEP)
     up = detectar_vertical(robot, self_node)
+    rec = Grabadora(legs) if GRABAR_REPETICION else None
+    if rec is not None:
+        pos_i, R_i, _ = leer_estado(self_node)
+        rec.meta['pose_ini'] = dict(pos=pos_i, R=R_i)
+        rec.meta['q_ini'] = {l: _q_pata(spot, l) for l in legs}
     etiqueta = ((f"RECORRER {len(pts_in)} PUNTOS ({perfil})" if multi else f"IR A PUNTO ({perfil})")
                 if objetivo is not None else f"CAMINAR DINÁMICO ({perfil})")
     print(f"[MODO {etiqueta}] up={up}  dt={dt*1000:.1f} ms")
 
-    # --- ORQUESTACIÓN POR VELOCIDAD / TIEMPO ---
+    #  ORQUESTACIÓN POR VELOCIDAD / TIEMPO 
     d0 = None
     if objetivo is not None:
         pos0, R0, com0 = leer_estado(self_node)
@@ -2218,12 +2251,15 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
     com_nom, _ = com_robot_cuerpo(q_nom)
     sway, margenes = calcular_sway(nominal, q_nom)
     peso = MASA_ROBOT * G
+    if rec is not None:
+        rec.meta.update(dx=dx, nominal=nominal, q_nom=q_nom, sway=sway, margenes_sway=margenes, peso=peso,
+                        com_nominal=com_nom, up=up)
     print(f"  DX={dx*1000:+.1f} mm  CoG modelo={com_nom*1000}")
     for l in legs:
         print(f"  sway {LEG_KEY[l]}: dx={sway[l][0]*1000:+6.1f} dy={sway[l][1]*1000:+6.1f} "
               f"margen={margenes[l]*1000:.0f} mm")
 
-    # --- LEVANTARSE POR POSICIÓN ---
+    #  LEVANTARSE POR POSICIÓN 
     q_ini = {}
     for l in legs:
         v = spot.legs[l].get_sensor_values()
@@ -2231,22 +2267,36 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
     n_lev = max(1, int(T_LEVANTAR / dt))
     for k in range(n_lev):
         a = 0.5 * (1.0 - math.cos(math.pi * (k + 1) / n_lev))
+        g_cmd, g_vel, g_q = {}, {}, {}
         for l in legs:
             q = q_ini[l] + (q_nom[l] - q_ini[l]) * a
             va = spot.legs[l].get_sensor_values()
             qa = np.array([va.get('abduction', q[0]), va.get('rotation', q[1]), va.get('elbow', q[2])])
-            spot.set_leg(l, *q, velocity=velocidad_ajustada(q, qa, dt, spot.legs[l].max_velocity))
+            vel_l = velocidad_ajustada(q, qa, dt, spot.legs[l].max_velocity)
+            spot.set_leg(l, *q, velocity=vel_l)
+            g_cmd[l], g_vel[l], g_q[l] = q, vel_l, qa
+        if rec is not None:
+            p_, R_, _ = leer_estado(self_node)
+            rec.pre(dict(pre_cmd=1.0, pre_t=robot.getTime(), pre_pos=p_, pre_R=R_),
+                    dict(pre_q_cmd=g_cmd, pre_vel=g_vel, pre_q_real=g_q))
         if robot.step(TIME_STEP) == -1:
             return
-    for _ in range(int(T_ASENTAR / dt)):
+    n_asent = int(T_ASENTAR / dt)
+    nan3 = np.full(3, np.nan)
+    for _ in range(n_asent):
+        if rec is not None:
+            p_, R_, _ = leer_estado(self_node)
+            rec.pre(dict(pre_cmd=0.0, pre_t=robot.getTime(), pre_pos=p_, pre_R=R_),
+                    dict(pre_q_cmd={l: nan3 for l in legs}, pre_vel={l: nan3 for l in legs},
+                         pre_q_real={l: _q_pata(spot, l) for l in legs}))
         if robot.step(TIME_STEP) == -1:
             return
 
-    # --- MARCO DE REFERENCIA (pose de arranque) ---
+    #  MARCO DE REFERENCIA (pose de arranque) 
     pos, R, com = leer_estado(self_node)
     marco = MarcoReferencia(com, R[:, 0], up)
 
-    # --- FASE 1: PLANIFICACIÓN (con el robot ya de pie; el tiempo de simulación no avanza) ---
+    #  FASE 1: PLANIFICACIÓN (con el robot ya de pie; el tiempo de simulación no avanza) 
     ruta, obj_rel, pts_rel = None, None, None
     if objetivo is not None:
         pts_rel = np.array([objetivo_a_marco(p_, OBJETIVO_MARCO, marco, com, up) for p_ in pts_in])
@@ -2285,7 +2335,7 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
         i_ff0 = int(2.25 * T_CICLO / dt)      # τ_ff solo ~2 ciclos; el resto se calcula al replanificar
     plan.planificar(peso=peso, verbose=True, i_ff=i_ff0)
 
-    # --- CAMBIO A MODO PAR PURO ---
+    #  CAMBIO A MODO PAR PURO 
     print("\n[CAMBIO A CONTROL POR PAR]  setPosition(inf) + setVelocity(max) + setTorque(τ)")
     for l in legs:
         spot.legs[l].enable_torque_mode()
@@ -2295,7 +2345,7 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
     tau_max_motor = min(spot.legs[l].max_torque for l in legs)
     ctrl = ControladorTorque(spot, kp=KP_TORQUE_DIN, kd=KD_TORQUE_DIN, tau_max=TAU_CMD_MAX_DIN)
 
-    # --- FASE 2: EJECUCIÓN POR PAR ---
+    #  FASE 2: EJECUCIÓN POR PAR 
     pies0 = [pie_a_mundo(self_node, cinematica_directa(*q_nom[l], left='left' in l), l) for l in legs]
     h_suelo = min(float(p @ up) for p in pies0)
     def a_suelo(p, extra=0.0): return p - (float(p @ up) - h_suelo - extra) * up
@@ -2325,6 +2375,11 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
         for p_ in pts_rel:
             traza_ref.agregar(p_ref0 + marco.d * p_[0] + marco.lat * p_[1])
 
+    if rec is not None:
+        rec.meta.update(h_suelo=h_suelo, p_ref0=p_ref0, L_ref=L_ref, pts_rel=pts_rel, obj_rel=obj_rel,
+                        marco_o=marco.o, marco_d=marco.d, marco_lat=marco.lat,
+                        n_lev=n_lev, n_asentar=n_asent, escala_paso=escala_paso)
+
     fig3d, ax3d, lineas3d = crear_figura_caminar(legs, L_ref, objetivo=obj_rel, puntos=pts_rel)
 
     log = dict(t=[], com_ref=[], psi=[], roll=[], pitch=[], margen=[], margen_real=[],
@@ -2353,7 +2408,7 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
         t = k * dt
         solo_ff = (k < N_WARMUP_TORQUE)
 
-        # --- REPLANIFICACIÓN EN LAZO CERRADO (solo ir a punto) ---
+        #  REPLANIFICACIÓN EN LAZO CERRADO (solo ir a punto) 
         llegada_ok = (ruta is not None and ruta.get('t_llegada') is not None
                       and t > ruta['t_llegada'] + 0.5 * T_CICLO)
         if (ruta is not None and REPLAN_ACTIVO and not llegada_ok
@@ -2377,7 +2432,7 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
 
         tau_cmd = ctrl.aplicar(q_d, qd_d, tau_ff, q_act, qd_act, solo_ff=solo_ff, t=t)
 
-        _, R_k, com = leer_estado(self_node)            # R actual (antes se reutilizaba la inicial)
+        pos_k, R_k, com = leer_estado(self_node)        # R actual (antes se reutilizaba la inicial)
         roll, pitch, psi = actitud_y_rumbo(R_k, up, marco)
         com_r = marco.a_ref(com)
 
@@ -2390,6 +2445,7 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
         log['t'].append(t); log['com_ref'].append(com_r)
         log['psi'].append(psi); log['roll'].append(roll); log['pitch'].append(pitch)
         log['margen'].append(margen)
+        pie_w, tau_med_k = {}, {}
         for l in legs:
             log['q_des'][l].append(q_d[l].copy())
             log['q_real'][l].append(q_act[l].copy())
@@ -2400,12 +2456,32 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
             tau_m_l = spot.legs[l].get_torque_feedback()
             log['tau_med'][l].append(tau_m_l)
             ctrl.registrar_tau(l, tau_m_l)
-            log['pie_ref'][l].append(marco.a_ref(pie_a_mundo(
-                self_node, cinematica_directa(*q_act[l], left='left' in l), l)))
+            tau_med_k[l] = tau_m_l
+            pie_w[l] = pie_a_mundo(self_node, cinematica_directa(*q_act[l], left='left' in l), l)
+            log['pie_ref'][l].append(marco.a_ref(pie_w[l]))
 
         mr_ = (medir_margen_real(com_r[:2], [log['pie_ref'][l][-1][:2] for l in apoyo])
                if len(apoyo) >= 3 else float('nan'))
         log['margen_real'].append(mr_)
+
+        if rec is not None:
+            kp_ = min(k, plan.N - 1)
+            rec.paso(
+                dict(t=t, t_sim=robot.getTime(), solo_ff=float(solo_ff), pos=pos_k, R=R_k, com_mundo=com,
+                     com_ref=com_r, vel_cuerpo=_vel_cuerpo(self_node), psi=psi, roll=roll, pitch=pitch,
+                     margen=margen, margen_real=mr_,
+                     consigna_S=_valor_ruta(ruta, 'S', k), consigna_omega=_valor_ruta(ruta, 'omega', k),
+                     consigna_rampa=_valor_ruta(ruta, 'rampa', k), consigna_sway_k=_valor_ruta(ruta, 'sway_k', k),
+                     consigna_x=_valor_ruta(ruta, 'x', k), consigna_y=_valor_ruta(ruta, 'y', k),
+                     consigna_psi=_valor_ruta(ruta, 'psi', k)),
+                dict(tau_cmd=tau_cmd, tau_ff=tau_ff, q_des=q_d, qd_des=qd_d,
+                     qdd_des={l: plan.qdd_des[l][kp_] for l in legs},
+                     q_real=q_act, qd_real=qd_act, tau_med=tau_med_k,
+                     pie_ref={l: log['pie_ref'][l][-1] for l in legs}, pie_mundo=pie_w,
+                     p_des={l: plan.p_des[l][kp_] for l in legs},
+                     z_perfil={l: plan.z_perfil[l][kp_] for l in legs},
+                     Fz_des={l: plan.Fz_des[l][kp_] for l in legs},
+                     apoyo={l: float(l in apoyo) for l in legs}))
 
         if k % (TRAZA_CADA * escala_paso) == 0:
             for l in legs:
@@ -2436,10 +2512,35 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
         if robot.step(TIME_STEP) == -1:
             break
 
-    # --- RESULTADOS ---
+    #  GRABACIÓN PARA REPETIR (se guarda antes de graficar, por si un gráfico falla) 
+    if rec is not None and rec.n_pasos >= 2:
+        extra_rec = {'plan_t': plan.t}
+        for l in legs:
+            k_ = LEG_KEY[l]
+            for nombre in ('p_des', 'z_perfil', 'q_des', 'qd_des', 'qdd_des', 'tau_ff', 'Fz_des'):
+                extra_rec[f'plan_{nombre}_{k_}'] = getattr(plan, nombre)[l]
+        if ruta is not None:
+            for nombre, a in _numericos(ruta).items(): extra_rec['ruta_' + nombre] = a
+            for nombre, a in _numericos(ruta0).items(): extra_rec['ruta0_' + nombre] = a
+        rec.meta.update(
+            dt=dt, time_step_ms=TIME_STEP, perfil=perfil, etiqueta=etiqueta, sufijo=sufijo,
+            creado=datetime.now().isoformat(timespec='seconds'), script=os.path.basename(__file__),
+            argv=sys.argv[1:], objetivo=objetivo, multi=multi, replans=replans,
+            usar_torque_feedback=bool(USAR_TORQUE_FEEDBACK), tau_max_motor=tau_max_motor,
+            n_warmup=N_WARMUP_TORQUE, duracion_plan=duracion, v_diseno=v_res,
+            config={n_: globals()[n_] for n_ in _CONFIG_GRABADA if n_ in globals()})
+        try:
+            archivo_rep = rec.guardar(CARPETA_GRABACIONES, sufijo, extra_rec)
+            print(f"\n[REPETICIÓN] grabación guardada: {archivo_rep}  "
+                  f"({os.path.getsize(archivo_rep) / 1e6:.1f} MB, {rec.n_pasos} pasos)\n"
+                  f"  Para reproducirla: MODO = MODO_REPETIR  (o argumento: Repetir \"{archivo_rep}\")")
+        except Exception as e_:
+            print(f"[REPETICIÓN] ERROR al guardar la grabación: {e_}")
+
+    #  RESULTADOS 
     if len(log['t']) < 2: return
     t = np.array(log['t']); com_ref = np.array(log['com_ref']); e_lat = com_ref[:, 1]
-    print(f"\n===== RESULTADOS ({etiqueta} -- par puro) =====")
+    print(f"\n RESULTADOS ({etiqueta} -- par puro) ")
     print(f"Avance total: {com_ref[-1, 0] - com_ref[0, 0]:.3f} m")
     ruta_plot = None
     if ruta is not None:
@@ -2519,7 +2620,7 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
 
     ctrl.resumen()
 
-    # ---- gráficos ----
+    # - gráficos -
     fig = plt.figure(figsize=(9, 7), num='Trayectoria 3D')
     ax3d2 = fig.add_subplot(1, 1, 1, projection='3d')
     if obj_rel is None:
@@ -2589,10 +2690,397 @@ def main_caminar_dinamico(perfil='normal', objetivo=None):
     if MOSTRAR_AL_FINAL: plt.show()
 
 
+#  REPETICIÓN: GRABACIÓN COMPLETA Y REPRODUCCIÓN SIN CÁLCULOS
+#
+#  Durante una corrida dinámica (cualquier modo "Caminar dinámico ...", "Ir a punto ...",
+#  "Recorrer puntos ...") la clase Grabadora guarda, paso a paso, TODO lo que se mandó y se midió.
+#  El archivo resultante (spot_repeticion_*.npz) es autosuficiente: con él, main_repeticion() vuelve a
+#  ejecutar la corrida sin planificar, sin cinemática inversa, sin dinámica y sin replanificar.
+#  Solo lee las referencias ya calculadas (q_des, qd_des, tau_ff) y, en el modo 'par', mantiene el mismo
+#  PD de la corrida original: reaplicar los pares sin realimentación NO funciona (marcha inestable en lazo abierto).
+#
+#  Contenido del archivo (np.load):
+#    meta_json              : JSON con configuración, parámetros, pose inicial, replanificaciones, etc.
+#    pre_*                  : fase de levantarse + asentarse (control por posición), un valor por paso
+#        pre_cmd (n,)            1 = se mandó posición ese paso, 0 = solo se esperó
+#        pre_q_cmd_<P> (n,3)     objetivo articular mandado          (NaN si pre_cmd = 0)
+#        pre_vel_<P>   (n,3)     velocidad mandada a cada motor      (NaN si pre_cmd = 0)
+#        pre_q_real_<P> (n,3)    ángulos medidos al inicio del paso
+#        pre_pos (n,3), pre_R (n,3,3), pre_t : pose del cuerpo en el mundo y tiempo de simulación
+#    fase por par (un valor por paso, <P> = FL/FR/RL/RR):
+#        t, t_sim, solo_ff       tiempo de la corrida, tiempo de Webots, paso solo con τ_ff (warmup)
+#        tau_cmd_<P> (N,3)       PAR APLICADO a los motores (ya saturado)  <- es lo que se reproduce
+#        tau_ff_<P>, q_des_<P>, qd_des_<P>, qdd_des_<P>   consignas del plan usadas en ese paso
+#        q_real_<P>, qd_real_<P>, tau_med_<P>             estado medido (ángulos, velocidades, par)
+#        pie_ref_<P>, pie_mundo_<P>, p_des_<P>            pie real (marco ref. / mundo) y objetivo cartesiano
+#        z_perfil_<P>, Fz_des_<P>, apoyo_<P>              perfil de elevación, fuerza de apoyo, 1 = en apoyo
+#        pos (N,3), R (N,3,3), vel_cuerpo (N,6)           pose y velocidad del cuerpo en el mundo
+#        com_mundo, com_ref, psi, roll, pitch, margen, margen_real
+#        consigna_S, consigna_omega, consigna_rampa, consigna_sway_k, consigna_x, consigna_y, consigna_psi
+#                                consigna de ruta vigente en ese paso (NaN si no hay ruta: modos de línea recta)
+#    plan_*  : plan final completo (p_des, q_des, qd_des, qdd_des, tau_ff, Fz_des, z_perfil por pata)
+#    ruta_*, ruta0_* : ruta ejecutada (tras replanificar) y plan inicial en lazo abierto
+FORMATO_GRABACION = 1
+
+_CONFIG_GRABADA = [
+    'TIME_STEP', 'ALTURA_CUERPO', 'DX_NOMINAL', 'LARGO_PASO', 'ALTURA_PASO', 'T_CICLO', 'DUTY', 'FASE_PATA',
+    'PERFIL_ELEVACION', 'ALTURA_MIN_AIRE', 'MARGEN_ESTABILIDAD', 'SWAY_MAX', 'SWAY_EXTRA', 'T_LEVANTAR',
+    'T_ASENTAR', 'T_CAMINATA', 'CICLOS_RAMPA', 'Y_LIM_GIRO', 'VELOCIDAD_AJUSTADA', 'KP_TORQUE_DIN',
+    'KD_TORQUE_DIN', 'TAU_CMD_MAX_DIN', 'ALPHA_QD_FILTRO', 'N_WARMUP_TORQUE', 'USAR_TORQUE_FEEDBACK',
+    'TAU_MAX_DEFECTO', 'OBJETIVO_XY', 'OBJETIVO_MARCO', 'PERFIL_IR_A_PUNTO', 'OBJETIVO_TOL', 'PUNTOS_XY',
+    'LIMITAR_RADIO_GIRO', 'PUNTOS_PARAR', 'PUNTOS_RADIO_PASO', 'PAUSA_PUNTOS', 'VELOCIDAD_OBJETIVO',
+    'TIEMPO_OBJETIVO', 'DISTANCIA_RECTA', 'S_CAP', 'V_MIN', 'V_MAX', 'REPLAN_ACTIVO', 'REPLAN_CADA_CICLOS',
+    'SEGUIR_RUTA', 'LOOKAHEAD', 'SWAY_ADAPTATIVO', 'SWAY_K0', 'SWAY_K_MIN', 'SWAY_K_MAX', 'MARGEN_REAL_OBJ',
+    'ETA_PRIOR_AVANCE', 'ETA_PRIOR_GIRO', 'MASA_ROBOT', 'G', 'TRAZA_CADA', 'PERFILES_MARCHA',
+]
+
+
+def _a_json(x):
+    """Convierte arrays/escalares numpy, tuplas y NaN a algo que json pueda escribir."""
+    if isinstance(x, dict):             return {str(k): _a_json(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):    return [_a_json(v) for v in x]
+    if isinstance(x, np.ndarray):       return _a_json(x.tolist())
+    if isinstance(x, np.generic):       return _a_json(x.item())
+    if isinstance(x, float):            return x if math.isfinite(x) else None
+    if isinstance(x, (bool, int, str)) or x is None: return x
+    return str(x)
+
+
+def _numericos(d):
+    """De un dict (p. ej. la ruta) se queda solo con lo que sea array numérico no vacío."""
+    out = {}
+    for nombre, v in d.items():
+        try:
+            a = np.asarray(v, dtype=float)
+        except (TypeError, ValueError):
+            continue
+        if a.ndim >= 1 and a.size > 0:
+            out[nombre] = a
+    return out
+
+
+def _valor_ruta(ruta, nombre, k):
+    """Valor de la consigna de ruta en la muestra k (NaN si no hay ruta o no existe ese campo)."""
+    if ruta is None or nombre not in ruta:
+        return float('nan')
+    a = ruta[nombre]
+    try:
+        return float(a[min(k, len(a) - 1)])
+    except (TypeError, ValueError, IndexError):
+        return float('nan')
+
+
+def _vel_cuerpo(self_node):
+    try:
+        return np.array(self_node.getVelocity(), float)
+    except Exception:
+        return np.full(6, np.nan)
+
+
+def _q_pata(spot, l):
+    v = spot.legs[l].get_sensor_values()
+    return np.array([v.get('abduction', 0.0), v.get('rotation', 0.0), v.get('elbow', 0.0)])
+
+
+def R_a_eje_angulo(R):
+    """Matriz de rotación 3x3 -> [x, y, z, ángulo] (formato del campo `rotation` de Webots)."""
+    R = np.asarray(R, float)
+    ang = math.acos(float(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)))
+    if ang < 1e-9:
+        return [0.0, 0.0, 1.0, 0.0]
+    if math.pi - ang < 1e-6:                      # ~180°: el eje sale de la diagonal (R = 2aaᵀ − I)
+        a = np.sqrt(np.maximum((np.diag(R) + 1.0) / 2.0, 0.0))
+        i = int(np.argmax(a))
+        for j in range(3):
+            if j != i:
+                a[j] = math.copysign(a[j], R[i, j] + R[j, i])
+        a /= np.linalg.norm(a)
+        return [float(a[0]), float(a[1]), float(a[2]), math.pi]
+    ax = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / (2.0 * math.sin(ang))
+    ax /= np.linalg.norm(ax)
+    return [float(ax[0]), float(ax[1]), float(ax[2]), float(ang)]
+
+
+class Grabadora:
+    """Acumula en memoria todo lo ejecutado y lo escribe en un único .npz comprimido."""
+    def __init__(self, legs):
+        self.legs = list(legs)
+        self.meta = {}
+        self._pre = {}
+        self._pas = {}
+
+    def _reg(self, destino, escalares, patas):
+        for nombre, v in escalares.items():
+            destino.setdefault(nombre, []).append(np.array(v, dtype=float))     # np.array copia
+        for nombre, d in patas.items():
+            for l in self.legs:
+                destino.setdefault(f"{nombre}_{LEG_KEY[l]}", []).append(np.array(d[l], dtype=float))
+
+    def pre(self, escalares, patas):
+        """Un paso de la fase de levantarse / asentarse."""
+        self._reg(self._pre, escalares, patas)
+
+    def paso(self, escalares, patas):
+        """Un paso de la fase por par."""
+        self._reg(self._pas, escalares, patas)
+
+    @property
+    def n_pre(self):
+        return len(self._pre.get('pre_cmd', []))
+
+    @property
+    def n_pasos(self):
+        return len(self._pas.get('t', []))
+
+    def guardar(self, carpeta, sufijo='', extra=None):
+        arrays = {}
+        for nombre, lista in self._pre.items():
+            arrays[nombre if nombre.startswith('pre_') else 'pre_' + nombre] = np.stack(lista)
+        for nombre, lista in self._pas.items():
+            arrays[nombre] = np.stack(lista)
+        for nombre, a in (extra or {}).items():
+            if nombre in arrays:
+                raise KeyError(f"nombre repetido en la grabación: '{nombre}'")
+            arrays[nombre] = np.asarray(a)
+        meta = dict(self.meta)
+        meta.update(formato=FORMATO_GRABACION, legs=self.legs, n_pre=self.n_pre, n_pasos=self.n_pasos,
+                    claves=sorted(arrays.keys()))
+        arrays['meta_json'] = np.array(json.dumps(_a_json(meta)))
+        os.makedirs(carpeta, exist_ok=True)
+        marca = datetime.now().strftime('%Y%m%d_%H%M%S')
+        ruta = os.path.join(carpeta, f"spot_repeticion{sufijo}_{marca}.npz")
+        tmp = ruta[:-4] + '.tmp.npz'
+        np.savez_compressed(tmp, **arrays)
+        os.replace(tmp, ruta)
+        return ruta
+
+
+def cargar_grabacion(ruta):
+    """Devuelve (meta, datos): `meta` dict de la configuración, `datos` dict de arrays."""
+    with np.load(ruta, allow_pickle=False) as d:
+        datos = {k: d[k] for k in d.files}
+    meta = json.loads(datos.pop('meta_json').item())
+    if meta.get('formato', 0) > FORMATO_GRABACION:
+        print(f"[REPETICIÓN] AVISO: el archivo es de un formato más nuevo ({meta['formato']}) que este script.")
+    return meta, datos
+
+
+def _resolver_archivo_repeticion(archivo):
+    if archivo:
+        archivo = os.path.expanduser(str(archivo).strip().strip('"'))
+        for cand in (archivo, os.path.join(CARPETA_GRABACIONES, archivo)):
+            if os.path.isfile(cand):
+                return cand
+        raise FileNotFoundError(f"no existe la grabación '{archivo}'")
+    cands = [c for c in glob.glob(os.path.join(CARPETA_GRABACIONES, 'spot_repeticion*.npz'))
+             if not c.endswith('.tmp.npz')]
+    if not cands:
+        raise FileNotFoundError(f"no hay grabaciones spot_repeticion*.npz en {CARPETA_GRABACIONES}")
+    return max(cands, key=os.path.getmtime)
+
+
+def _trazas_repeticion(robot, meta, D, legs, n_max):
+    """Trazas de Webots (prefijo WREP_) a partir de lo grabado. None si REPLAY_TRAZAS = False."""
+    if not REPLAY_TRAZAS:
+        return None
+    up = np.array(meta['up'], float); h_suelo = float(meta['h_suelo'])
+    def a_suelo(p, extra=0.0): return p - (float(p @ up) - h_suelo - extra) * up
+    trazas = {l: TrazaWebots(robot, f"WREP_{LEG_KEY[l]}", COLORES_RGB[l], D[f'pie_mundo_{LEG_KEY[l]}'][0], n_max)
+              for l in legs}
+    traza_com = TrazaWebots(robot, "WREP_COM", (1, 1, 0), a_suelo(D['com_mundo'][0], 0.008), n_max)
+    pts = meta.get('pts_rel')
+    p_ref0 = np.array(meta['p_ref0'], float)
+    d_ref, lat = np.array(meta['marco_d'], float), np.array(meta['marco_lat'], float)
+    traza_ref = TrazaWebots(robot, "WREP_REF", (1, 1, 1), p_ref0, 1 if not pts else len(pts))
+    if not pts:
+        traza_ref.agregar(p_ref0 + d_ref * float(meta['L_ref']))
+    else:
+        for p_ in pts:
+            traza_ref.agregar(p_ref0 + d_ref * p_[0] + lat * p_[1])
+    return dict(trazas=trazas, com=traza_com, a_suelo=a_suelo)
+
+
+def _agregar_trazas(tr, D, legs, j):
+    for l in legs:
+        tr['trazas'][l].agregar(D[f'pie_mundo_{LEG_KEY[l]}'][j])
+    tr['com'].agregar(tr['a_suelo'](D['com_mundo'][j], 0.008))
+
+
+def _restaurar_pose(self_node, pos, R):
+    f_t, f_r = self_node.getField('translation'), self_node.getField('rotation')
+    if f_t is None or f_r is None:
+        print("  AVISO: el nodo del robot no expone translation/rotation; no se puede restaurar la pose.")
+        return
+    f_t.setSFVec3f([float(v) for v in pos])
+    f_r.setSFRotation(R_a_eje_angulo(R))
+    self_node.resetPhysics()
+
+
+def main_repeticion(archivo=None):
+    """Reproduce una grabación en tiempo real, sin planificar, sin cinemática inversa y sin dinámica."""
+    global TIME_STEP
+    try:
+        archivo = _resolver_archivo_repeticion(archivo)
+    except FileNotFoundError as e:
+        print(f"[REPETICIÓN] ERROR: {e}")
+        return
+    meta, D = cargar_grabacion(archivo)
+    legs = list(meta['legs'])
+    modo_rep = str(REPLAY_MODO).lower().strip()
+    if modo_rep == 'visual':
+        print("[REPETICIÓN] El modo 'visual' (teletransporte) fue retirado; se usa 'posicion'.")
+        modo_rep = 'posicion'
+    if modo_rep not in ('par', 'par_abierto', 'posicion'):
+        print(f"[REPETICIÓN] REPLAY_MODO '{REPLAY_MODO}' no válido; se usa 'par'.")
+        modo_rep = 'par'
+
+    robot = Supervisor()
+    TIME_STEP = max(1, int(round(robot.getBasicTimeStep())))
+    dt = TIME_STEP / 1000.0
+    dt_rec = float(meta['dt'])
+    mismo_dt = abs(dt - dt_rec) < 1e-9
+    spot = SpotRobot(robot); self_node = robot.getSelf()
+    if set(legs) != set(spot.leg_names):
+        print(f"[REPETICIÓN] ERROR: las patas de la grabación {legs} no coinciden con las del robot.")
+        return
+    n_pre, N = int(meta['n_pre']), int(meta['n_pasos'])
+    if N < 2:
+        print("[REPETICIÓN] ERROR: la grabación no tiene pasos de ejecución.")
+        return
+    Nk = N if mismo_dt else int(round(N * dt_rec / dt))
+    print(f"[MODO REPETICIÓN] {os.path.basename(archivo)}  (REPLAY_MODO='{modo_rep}')\n"
+          f"  grabada: {meta.get('creado', '?')} | {meta.get('etiqueta', '?')} | "
+          f"{N * dt_rec:.1f} s de marcha + {n_pre * dt_rec:.1f} s de preparación | dt grabado={dt_rec * 1000:.1f} ms")
+    if not mismo_dt:
+        print(f"  AVISO: basicTimeStep actual ({dt * 1000:.1f} ms) != grabado ({dt_rec * 1000:.1f} ms). "
+              f"Las referencias se interpolan por tiempo; la repetición no será idéntica.")
+        if modo_rep == 'par_abierto':
+            print("  'par_abierto' exige el mismo basicTimeStep -> se usa 'par'.")
+            modo_rep = 'par'
+    if n_pre > 0 and not mismo_dt:
+        print("  AVISO: la fase de levantarse se repite paso a paso, así que durará distinto con otro basicTimeStep.")
+    if REPLAY_TIEMPO_REAL:
+        try:
+            robot.simulationSetMode(Supervisor.SIMULATION_MODE_REAL_TIME)
+            #print("123")
+        except Exception as e:
+            print(f"  AVISO: no se pudo fijar el modo tiempo real ({e}); ajusta la velocidad en Webots.")
+
+    robot.step(TIME_STEP)                      # igual que la corrida original (los sensores empiezan a medir)
+    pos_i, R_i, _ = leer_estado(self_node)
+    pose_g = meta.get('pose_ini')
+    if pose_g is not None:
+        d_pos = float(np.linalg.norm(pos_i - np.array(pose_g['pos'])))
+        d_rot = float(np.abs(R_i - np.array(pose_g['R'])).max())
+        if d_pos > 1e-3 or d_rot > 1e-3:
+            print(f"  La pose inicial difiere de la grabada (Δpos={d_pos * 1000:.1f} mm, ΔR={d_rot:.3f}).")
+            if REPLAY_RESTAURAR_POSE:
+                _restaurar_pose(self_node, pose_g['pos'], pose_g['R'])
+                print("  -> pose restaurada (translation/rotation + resetPhysics).")
+        q_g = meta.get('q_ini')
+        if q_g:
+            d_q = max(float(np.abs(_q_pata(spot, l) - np.array(q_g[l])).max()) for l in legs)
+            if d_q > 1e-3:
+                print(f"  AVISO: los ángulos iniciales difieren de los grabados (máx {math.degrees(d_q):.2f}°).")
+
+    # 1) levantarse + asentarse: exactamente los mismos comandos de posición grabados
+    for i in range(n_pre):
+        if D['pre_cmd'][i] > 0.5:
+            for l in legs:
+                kk = LEG_KEY[l]
+                spot.set_leg(l, *D[f'pre_q_cmd_{kk}'][i], velocity=D[f'pre_vel_{kk}'][i])
+        if robot.step(TIME_STEP) == -1:
+            return
+
+    # referencias grabadas, (N, 4, 3): solo se leen, no se calcula nada
+    def apilar(nombre): return np.stack([D[f'{nombre}_{LEG_KEY[l]}'] for l in legs], axis=1)
+    q_des_a, qd_des_a, tau_ff_a = apilar('q_des'), apilar('qd_des'), apilar('tau_ff')
+    tau_cmd_a, q_rec = apilar('tau_cmd'), apilar('q_real')
+    pos_rec = D['pos']
+    cfg = meta.get('config', {})
+    kp = float(cfg.get('KP_TORQUE_DIN', KP_TORQUE_DIN)); kd = float(cfg.get('KD_TORQUE_DIN', KD_TORQUE_DIN))
+    tau_lim = float(cfg.get('TAU_CMD_MAX_DIN', TAU_CMD_MAX_DIN)); alpha = float(cfg.get('ALPHA_QD_FILTRO', ALPHA_QD_FILTRO))
+    n_warm = int(meta.get('n_warmup', N_WARMUP_TORQUE))
+
+    def indice(k):
+        """(i, a): muestra grabada anterior y fracción hacia la siguiente. Con el mismo dt es exacto (a = 0)."""
+        if mismo_dt:
+            return min(k, N - 1), 0.0
+        x = min(k * dt / dt_rec, N - 1.0)
+        i = min(int(x), N - 2)
+        return i, x - i
+    def ref(A, i, a): return A[i] if a == 0.0 else (1 - a) * A[i] + a * A[i + 1]
+
+    torque = modo_rep in ('par', 'par_abierto')
+    if torque:
+        print("\n[CAMBIO A CONTROL POR PAR]  (repetición)  setPosition(inf) + setVelocity(max) + setTorque(τ)")
+        for l in legs:
+            spot.legs[l].enable_torque_mode()
+        if meta.get('usar_torque_feedback', USAR_TORQUE_FEEDBACK):
+            for l in legs:
+                spot.legs[l].habilitar_torque_feedback()
+    descr = {'par': f"PD con las referencias grabadas (Kp={kp:g}, Kd={kd:g}; sin planificador ni dinámica)",
+             'par_abierto': "pares grabados en lazo abierto (diverge si la simulación no es idéntica)",
+             'posicion': "control por posición hacia los q_des grabados (sin cálculos, la física decide)"}[modo_rep]
+    print(f"[REPETICIÓN] {Nk * dt:.1f} s | {descr}")
+
+    escala_paso = max(1, int(round(32.0 / TIME_STEP)))
+    paso_traza = TRAZA_CADA * escala_paso
+    tr = _trazas_repeticion(robot, meta, D, legs, Nk // paso_traza + 20)
+
+    dev_q, dev_pos = [], []
+    q_prev = None; qd_f = np.zeros((len(legs), 3)); cada5 = max(1, int(5.0 / dt))
+    for k in range(Nk):
+        i, a = indice(k)
+        q_m = np.stack([_q_pata(spot, l) for l in legs])
+        j = min(i + (1 if a >= 0.5 else 0), N - 1)                 # muestra grabada más cercana (solo para verificar)
+        if REPLAY_VERIFICAR:
+            dev_q.append(float(np.abs(q_m - q_rec[j]).max()))
+            dev_pos.append(float(np.linalg.norm(np.array(self_node.getPosition(), float) - pos_rec[j])))
+        if modo_rep == 'par_abierto':
+            tau = tau_cmd_a[k]
+        elif modo_rep == 'par':
+            qd_raw = np.zeros_like(q_m) if q_prev is None else (q_m - q_prev) / dt
+            qd_f = (1 - alpha) * qd_f + alpha * qd_raw             # mismo filtro que ControladorTorque.leer_qd
+            q_prev = q_m
+            tff = ref(tau_ff_a, i, a)
+            if k < n_warm:
+                tau = tff
+            else:
+                tau = tff + kp * (ref(q_des_a, i, a) - q_m) + kd * (ref(qd_des_a, i, a) - qd_f)
+            tau = np.clip(tau, -tau_lim, tau_lim)
+        if torque:
+            for n_, l in enumerate(legs):
+                spot.legs[l].set_torques({'abduction': float(tau[n_, 0]), 'rotation': float(tau[n_, 1]),
+                                          'elbow': float(tau[n_, 2])})
+        else:
+            q_t = ref(q_des_a, i, a)
+            for n_, l in enumerate(legs):
+                spot.set_leg(l, *q_t[n_], velocity=velocidad_ajustada(q_t[n_], q_m[n_], dt, spot.legs[l].max_velocity))
+        if tr is not None and k % paso_traza == 0:
+            _agregar_trazas(tr, D, legs, j)
+        if k % cada5 == 0:
+            txt = (f"  |Δq|máx={math.degrees(dev_q[-1]):6.2f}°  Δpos={dev_pos[-1] * 1000:7.1f} mm" if REPLAY_VERIFICAR else "")
+            tx2 = f"  |τ|máx={np.abs(tau).max():5.1f} N·m" if torque else ""
+            print(f"  t={k * dt:5.1f}s ({100.0 * k / Nk:3.0f} %){tx2}{txt}")
+        if robot.step(TIME_STEP) == -1:
+            return
+    print("[REPETICIÓN] terminada.")
+    if dev_q:
+        dq, dp = np.array(dev_q), np.array(dev_pos)
+        print(f"  Diferencia vs. corrida original: |Δq| medio={math.degrees(dq.mean()):.3f}° máx={math.degrees(dq.max()):.3f}° | "
+              f"Δpos medio={dp.mean() * 1000:.1f} mm máx={dp.max() * 1000:.1f} mm (final {dp[-1] * 1000:.1f} mm)")
+
+
 #  MAIN
 def main():
-    global OBJETIVO_XY, TIEMPO_OBJETIVO, DISTANCIA_RECTA, PUNTOS_XY
+    global OBJETIVO_XY, TIEMPO_OBJETIVO, DISTANCIA_RECTA, PUNTOS_XY, ARCHIVO_REPETICION
     modo = normalizar_modo(MODO)
+    if modo == 'REPETIR':
+        partes = str(MODO).split(None, 1)
+        if len(partes) > 1: ARCHIVO_REPETICION = partes[1].strip().strip('"')
+        main_repeticion(ARCHIVO_REPETICION)
+        return
     if modo == 'DIN_PUNTO':
         if len(_NUMS) >= 2: OBJETIVO_XY = (_NUMS[0], _NUMS[1])
         if len(_NUMS) >= 3: TIEMPO_OBJETIVO = _NUMS[2]

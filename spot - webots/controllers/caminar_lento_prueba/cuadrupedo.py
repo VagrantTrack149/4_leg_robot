@@ -231,6 +231,8 @@ PARAMS_TEMPLATE = dict(
 
 
 def matriz_inercia(q1, q2, q3, P):
+    "Matriz inercial del robot (3x3) para la pata, M(q) = d2L/dqd2"
+    ## Nota, no recuerdo porque todo lo defini como x0, x1, x2, ... en vez de usar nombres descriptivos.
     D2_Y, D3, FEMUR_Y, FEMUR_Z, I1zz, I2xx, I2xy, I2xz, I2yy, I2yz, I2zz, I3xx, I3xy, I3xz, I3yy, I3yz, I3zz, c1x, c1y, c2x, c2y, c2z, c3x, c3y, c3z, m1, m2, m3, s = (
         P['D2_Y'], P['D3'], P['FEMUR_Y'], P['FEMUR_Z'], P['I1zz'], P['I2xx'], P['I2xy'], P['I2xz'], P['I2yy'],
         P['I2yz'], P['I2zz'], P['I3xx'], P['I3xy'], P['I3xz'], P['I3yy'], P['I3yz'], P['I3zz'], P['c1x'], P['c1y'],
@@ -310,6 +312,8 @@ def matriz_inercia(q1, q2, q3, P):
 
 
 def matriz_coriolis(q1, q2, q3, dq1, dq2, dq3, P):
+    "Matriz de Coriolis del robot (3x3) para la pata, C(q,qd) = d2L/dqd dq"
+    ## Nota, aqui tampoco recuerdo jaja, pero funciona decente.
     D2_Y, D3, FEMUR_Y, FEMUR_Z, I2xy, I2xz, I2yy, I2yz, I2zz, I3xy, I3xz, I3yy, I3yz, I3zz, c2x, c2y, c2z, c3x, c3y, c3z, m2, m3, s = (
         P['D2_Y'], P['D3'], P['FEMUR_Y'], P['FEMUR_Z'], P['I2xy'], P['I2xz'], P['I2yy'], P['I2yz'], P['I2zz'],
         P['I3xy'], P['I3xz'], P['I3yy'], P['I3yz'], P['I3zz'], P['c2x'], P['c2y'], P['c2z'], P['c3x'], P['c3y'],
@@ -382,6 +386,8 @@ def matriz_coriolis(q1, q2, q3, dq1, dq2, dq3, P):
 
 
 def vector_gravedad(q1, q2, q3, P):
+    """Vector de gravedad del robot (3,) para la pata, g(q)"""
+    ## recordar colocar mejores nombres en las variables
     D2_Y, D3, FEMUR_Y, FEMUR_Z, c1x, c1y, c2x, c2y, c2z, c3x, c3y, c3z, g, m1, m2, m3, s = (
         P['D2_Y'], P['D3'], P['FEMUR_Y'], P['FEMUR_Z'], P['c1x'], P['c1y'], P['c2x'], P['c2y'], P['c2z'], P['c3x'],
         P['c3y'], P['c3z'], P['g'], P['m1'], P['m2'], P['m3'], P['s'],)
